@@ -80,8 +80,9 @@ TOKEN="${HEDGEHOG_TOKEN:-$(openssl rand -hex 32)}"
 mark hedgehog begin
 # 5) supervisor-loop (respawn процесса) --------------------------------------
 # Нет systemd в контейнере — держим Ёжика простым while-loop через nohup.
-# ВНИМАНИЕ: при РЕСТАРТЕ контейнера процесс не поднимется сам (нет init) —
-# тогда переустанови или добавь запуск run-loop.sh в entrypoint контейнера.
+# При РЕСТАРТЕ контейнера процесс сам не поднимется (нет init) — это лечит
+# шаг 5b (сторож-контейнер на хосте), если доступен docker-сокет хоста;
+# иначе — добавь запуск run-loop.sh в entrypoint/CMD контейнера.
 cat > "$SRC_DIR/run-loop.sh" <<EOF
 #!/usr/bin/env bash
 export HEDGEHOG_HOST=0.0.0.0
@@ -105,6 +106,90 @@ sleep 1
 setsid nohup "$SRC_DIR/run-loop.sh" >/dev/null 2>&1 &
 sleep 4
 mark hedgehog ok
+
+# 5b) автозапуск после рестарта контейнера/хоста (§container-autostart) -------
+# Если в контейнере есть docker CLI и сокет хоста, ставим на ХОСТЕ сторож-
+# контейнер hh-autostart-<имя> (--restart unless-stopped): раз в 60 с он
+# проверяет, что целевой контейнер запущен и в нём жив run-loop.sh, иначе
+# поднимает его через `docker exec -d`. Цель и путь передаются сторожу
+# позиционными аргументами ($1/$2) — без подстановки в текст скрипта.
+# Шаг НИКОГДА не валит установку: всё внутри вызывается под `|| true`.
+AUTOSTART_WATCH_IMAGE="docker:cli"
+
+# Скрипт сторожа (sh, выполняется на хосте в отдельном контейнере).
+# $1 — имя целевого контейнера, $2 — SRC_DIR внутри него. Токен не печатает.
+hh_watchdog_script(){
+  cat <<'WATCH'
+t="$1"; src="$2"
+log(){ echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) [hh-autostart] $*"; }
+log "старт: цель=$t run-loop=$src/run-loop.sh"
+while true; do
+  if [ "$(docker inspect -f '{{.State.Running}}' "$t" 2>/dev/null)" = "true" ]; then
+    if ! docker exec "$t" sh -c 'grep -qs "run-loo[p]\.sh" /proc/[0-9]*/cmdline' >/dev/null 2>&1; then
+      log "run-loop не найден — запускаю"
+      if docker exec -d "$t" setsid "$src/run-loop.sh"; then log "запущен"; else log "ОШИБКА запуска"; fi
+    fi
+  fi
+  sleep 60
+done
+WATCH
+}
+
+# Свой контейнер на хосте: hostname (= короткий id) или id из cgroup/mountinfo.
+hh_self_container(){
+  local c id
+  for c in "$(hostname 2>/dev/null)" \
+           "$(grep -oE '[0-9a-f]{64}' /proc/self/cgroup 2>/dev/null | head -n1)" \
+           "$(grep -oE 'containers/[0-9a-f]{64}' /proc/self/mountinfo 2>/dev/null | head -n1 | cut -d/ -f2)"; do
+    [ -n "$c" ] || continue
+    id="$(docker inspect -f '{{.Id}}' "$c" 2>/dev/null)" || continue
+    [ -n "$id" ] && { echo "$id"; return 0; }
+  done
+  return 1
+}
+
+# Полный argv `docker run` для сторожа (NUL-разделённый — для проверки/запуска).
+hh_watchdog_argv(){ # $1 имя сторожа, $2 образ, $3 цель, $4 SRC_DIR
+  printf '%s\0' docker run -d --name "$1" --restart unless-stopped \
+    --log-opt max-size=1m --log-opt max-file=2 \
+    -v /var/run/docker.sock:/var/run/docker.sock \
+    --user 0:0 --entrypoint sh "$2" \
+    -c "$(hh_watchdog_script)" hh-autostart "$3" "$4"
+}
+
+hh_setup_autostart(){
+  local self name img wname a
+  command -v docker >/dev/null 2>&1 || { AUTOSTART_WHY="нет docker CLI в контейнере"; return 1; }
+  timeout 20 docker info >/dev/null 2>&1 || { AUTOSTART_WHY="недоступен docker-сокет хоста"; return 1; }
+  self="$(hh_self_container)" || { AUTOSTART_WHY="не удалось определить свой контейнер на хосте"; return 1; }
+  name="$(docker inspect -f '{{.Name}}' "$self" 2>/dev/null)"; name="${name#/}"
+  [ -n "$name" ] || { AUTOSTART_WHY="не удалось получить имя своего контейнера"; return 1; }
+  img="$(docker inspect -f '{{.Config.Image}}' "$self" 2>/dev/null)"
+  if [ -n "$img" ] && timeout 60 docker run --rm --entrypoint sh "$img" -c 'command -v docker' >/dev/null 2>&1; then
+    log "автозапуск: образ сторожа = образ контейнера ($img)"
+  else
+    img="$AUTOSTART_WATCH_IMAGE"
+    log "автозапуск: скачиваю образ сторожа $img"
+    timeout 180 docker pull -q "$img" >/dev/null 2>&1 || { AUTOSTART_WHY="не удалось скачать $img"; return 1; }
+  fi
+  wname="hh-autostart-$name"
+  docker rm -f "$wname" >/dev/null 2>&1 || true
+  local argv=()
+  while IFS= read -r -d '' a; do argv+=("$a"); done < <(hh_watchdog_argv "$wname" "$img" "$name" "$SRC_DIR")
+  "${argv[@]}" >/dev/null 2>&1 || { AUTOSTART_WHY="не удалось создать контейнер $wname"; return 1; }
+  AUTOSTART_WATCH="$wname"
+  return 0
+}
+
+mark autostart begin
+AUTOSTART_WHY=""; AUTOSTART_WATCH=""
+if hh_setup_autostart; then
+  log "автозапуск: сторож $AUTOSTART_WATCH на хосте (логи: docker logs $AUTOSTART_WATCH; отключить: docker rm -f $AUTOSTART_WATCH)"
+  mark autostart ok
+else
+  log "Автозапуск не настроен (${AUTOSTART_WHY:-причина неизвестна}): при рестарте контейнера запустите \`setsid nohup $SRC_DIR/run-loop.sh >/dev/null 2>&1 &\` или добавьте его в entrypoint/CMD контейнера"
+  mark autostart skip
+fi
 
 # 6) ждём старт и считаем TLS-отпечаток ---------------------------------------
 mark tls begin
