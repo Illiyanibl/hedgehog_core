@@ -63,5 +63,10 @@
   "auth.changed": "登录方式已更改，当前请求已中断，请重新发送消息",
   "auth.token_invalid": "令牌格式无效",
   "cli.install_failed": "无法安装 {cli}：{error}",
-  "auth.already_logged_in": "已登录。如果令牌无效，请退出（logout）后重新登录。"
+  "auth.already_logged_in": "已登录。如果令牌无效，请退出（logout）后重新登录。",
+  "changes.disabled": "变更跟踪已关闭",
+  "changes.unavailable": "此聊天或回合的变更未被跟踪",
+  "changes.history_gone": "此回合的变更已不再保存",
+  "changes.not_found": "未找到变更",
+  "changes.too_large": "文件过大：未保存其内容"
 }

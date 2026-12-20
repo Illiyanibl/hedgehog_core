@@ -14,7 +14,8 @@ import json
 import time
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (BaseModel, ConfigDict, Field, StrictBool, StrictInt,
+                      ValidationError, field_validator)
 
 from .ids import new_ulid
 
@@ -48,6 +49,12 @@ class Err:
     BAD_BASE_URL = "BAD_BASE_URL"
     # §auth: способ входа сменили — текущий ход прерван (отправьте сообщение снова).
     AUTH_CHANGED = "AUTH_CHANGED"
+    # §changes (§24): «Изменения» выключены / не отслеживаются для чата или хода /
+    # ход вытеснен квотой, очищен или noContent / неизвестный ход или путь.
+    CHANGES_DISABLED = "CHANGES_DISABLED"
+    CHANGES_UNAVAILABLE = "CHANGES_UNAVAILABLE"
+    HISTORY_GONE = "HISTORY_GONE"
+    NOT_FOUND = "NOT_FOUND"
 
 
 class BadFrame(Exception):
@@ -433,6 +440,47 @@ class NekoOpenViewPayload(_Payload):
     url: str = Field(default="", max_length=2000)
 
 
+# ---------- §changes (§24): изменения файлов за ход ----------
+
+_ULID = r"^[0-9A-HJKMNP-TV-Z]{26}$"
+
+
+class SetChangesConfigPayload(_Payload):
+    """§24.5: настройки «Изменений» уровня сервера; вне диапазона → BAD_FRAME."""
+    enabled: StrictBool | None = None
+    maxTurns: StrictInt | None = Field(default=None, ge=1, le=20)
+    maxMB: StrictInt | None = Field(default=None, ge=1, le=25)
+
+
+class ClearChangesPayload(_Payload):
+    """§24.11: без chatId — история всех чатов."""
+    chatId: str | None = Field(default=None, pattern=r"^[A-Za-z0-9]{1,64}$")
+
+
+class ListChangesPayload(_Payload):
+    before: str | None = Field(default=None, pattern=_ULID)
+    limit: StrictInt = Field(default=20, ge=1, le=20)
+
+
+def _check_change_path(v: str) -> str:
+    """§24.10: путь — относительный, без NUL и компонентов '..'."""
+    if (not v or len(v) > 4096 or "\0" in v or v.startswith("/")
+            or any(part == ".." for part in v.split("/"))):
+        raise ValueError("bad path")
+    return v
+
+
+class GetFileDiffPayload(_Payload):
+    turnId: str = Field(pattern=_ULID)
+    path: str
+
+    _path = field_validator("path")(_check_change_path)
+
+
+class GetFileVersionPayload(GetFileDiffPayload):
+    side: Literal["before", "after"]
+
+
 # type → (payload-модель, нужен ли chatId в обёртке)
 CLIENT_FRAME_TYPES: dict[str, tuple[type[_Payload], bool]] = {
     "user_msg": (UserMsgPayload, True),
@@ -520,6 +568,13 @@ CLIENT_FRAME_TYPES: dict[str, tuple[type[_Payload], bool]] = {
     # §limits: лимиты подписки (5ч/недельное окна). per-chat — ответ приходит
     # в активный чат карточкой.
     "get_limits": (CliTypePayload, True),
+    # §changes (§24): настройки/очистка — глобальные; список/diff/версия — per-chat
+    "get_changes_config": (EmptyPayload, False),
+    "set_changes_config": (SetChangesConfigPayload, False),
+    "clear_changes": (ClearChangesPayload, False),
+    "list_changes": (ListChangesPayload, True),
+    "get_file_diff": (GetFileDiffPayload, True),
+    "get_file_version": (GetFileVersionPayload, True),
 }
 
 

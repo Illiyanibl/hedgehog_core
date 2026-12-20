@@ -63,5 +63,10 @@
   "auth.changed": "Die Anmeldemethode wurde geändert; die laufende Anfrage wurde abgebrochen – Nachricht erneut senden",
   "auth.token_invalid": "Ungültiges Token-Format",
   "cli.install_failed": "{cli} konnte nicht installiert werden: {error}",
-  "auth.already_logged_in": "Sie sind bereits angemeldet. Wenn das Token nicht funktioniert, melden Sie sich ab (logout) und erneut an."
+  "auth.already_logged_in": "Sie sind bereits angemeldet. Wenn das Token nicht funktioniert, melden Sie sich ab (logout) und erneut an.",
+  "changes.disabled": "Änderungsverfolgung ist deaktiviert",
+  "changes.unavailable": "Änderungen werden für diesen Chat oder Zug nicht verfolgt",
+  "changes.history_gone": "Die Änderungen dieses Zugs sind nicht mehr gespeichert",
+  "changes.not_found": "Änderung nicht gefunden",
+  "changes.too_large": "Die Datei ist zu groß: ihr Inhalt wird nicht gespeichert"
 }

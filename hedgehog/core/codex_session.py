@@ -443,14 +443,16 @@ class CodexSession(AgentSessionBase):
             wait_done.cancel()
             wait_int.cancel()
             wait_dead.cancel()
+        # §changes: ход прерван новым сообщением (turn/interrupt)
+        self._turn_interrupted = self._turn_status == "interrupted"
         if self._turn_status == "failed" or (
                 self._turn_status is None and self._turn_error):
             raise RuntimeError(self._turn_error or "codex turn failed")
         text = "".join(self._turn_text)
         await self._flush_delta()
-        await self._publish("agent_done", {
+        self._note_agent_done(await self._publish("agent_done", {
             "result": text,
             "usage": {"input_tokens": self._turn_usage[0],
-                      "output_tokens": self._turn_usage[1]}})
+                      "output_tokens": self._turn_usage[1]}}))
         self._agent_msg_id = new_ulid()
         return text, self._turn_status == "completed"

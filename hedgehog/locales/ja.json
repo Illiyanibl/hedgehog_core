@@ -63,5 +63,10 @@
   "auth.changed": "サインイン方法が変更されたため、現在のリクエストは中断されました。メッセージを再送してください",
   "auth.token_invalid": "トークンの形式が無効です",
   "cli.install_failed": "{cli} をインストールできませんでした: {error}",
-  "auth.already_logged_in": "すでにサインインしています。トークンが機能しない場合は、ログアウト（logout）してから再度サインインしてください。"
+  "auth.already_logged_in": "すでにサインインしています。トークンが機能しない場合は、ログアウト（logout）してから再度サインインしてください。",
+  "changes.disabled": "変更の追跡はオフです",
+  "changes.unavailable": "このチャットまたはターンの変更は追跡されていません",
+  "changes.history_gone": "このターンの変更はもう保存されていません",
+  "changes.not_found": "変更が見つかりません",
+  "changes.too_large": "ファイルが大きすぎます：内容は保存されていません"
 }

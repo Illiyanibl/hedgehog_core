@@ -11,6 +11,7 @@ AntigravitySession (и будущие CLI): тулы живут в одном м
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import mimetypes
 import re
@@ -36,6 +37,63 @@ class HedgehogToolHost:
     # §multi-cli: приём новых сообщений закрыт (set_cli/stop) — handle_user_msg
     # бросает SessionClosed, а не оживляет остановленную сессию.
     _intake_closed: bool = False
+    # §changes (§24): регистратор изменений хода (сервис wss/services/changes.py,
+    # ставит сервер при регистрации сессии; None — снимков нет). Флаги ТЕКУЩЕГО
+    # хода: прерван новым сообщением; id последнего agent_done хода (afterId).
+    _changes: Any = None
+    _turn_interrupted: bool = False
+    _turn_after_id: str | None = None
+
+    def attach_changes(self, recorder) -> None:
+        """§changes: подключить регистратор (begin_turn/finish_turn)."""
+        self._changes = recorder
+
+    def _note_agent_done(self, frame) -> None:
+        """§changes: запомнить id кадра agent_done ЭТОГО хода (afterId)."""
+        if isinstance(frame, dict) and frame.get("id"):
+            self._turn_after_id = frame["id"]
+
+    @contextlib.asynccontextmanager
+    async def _turn_scope(self):
+        """§changes: границы хода для обоих циклов (_run ClaudeSession и
+        AgentSessionBase). Вход — снимок «до» (ход не ждёт дольше мягкого
+        бюджета), выход — снимок «после» и turn_changes. Отмена (остановка
+        сессии) не задерживается: снимок «после» доделывается фоном (aborted).
+        Сбой регистратора ход не роняет."""
+        self._turn_interrupted = False
+        self._turn_after_id = None
+        rec = self._changes
+        turn = None
+        if rec is not None:
+            try:
+                turn = await rec.begin_turn(self.meta.chatId, self.meta.cwd)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                log.warning("changes.begin_failed", chat=self.meta.chatId,
+                            err=type(e).__name__)
+        aborted = False
+        try:
+            yield
+        except asyncio.CancelledError:
+            aborted = True
+            raise
+        finally:
+            if turn is not None:
+                try:
+                    task = rec.finish_turn(
+                        turn, interrupted=self._turn_interrupted,
+                        aborted=aborted, after_id=self._turn_after_id)
+                    if not aborted and task is not None:
+                        # shield: отмена воркера посреди снимка «после» не
+                        # обрывает запись хода — она доедет фоном
+                        await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    if not aborted:
+                        raise
+                except Exception as e:  # noqa: BLE001
+                    log.warning("changes.finish_failed", chat=self.meta.chatId,
+                                err=type(e).__name__)
 
     def close_intake(self) -> None:
         self._intake_closed = True

@@ -609,6 +609,7 @@ class ClaudeSession(HedgehogToolHost):
                 return
             if self._interrupt_evt.is_set():
                 self._interrupt_evt.clear()
+                self._turn_interrupted = True     # §changes: флаг interrupted
                 await self._interrupt_current()   # прерываем ТЕКУЩИЙ ход воркера
 
     async def request(self, frame_type: str, payload: dict[str, Any], *,
@@ -645,7 +646,8 @@ class ClaudeSession(HedgehogToolHost):
             self._last_turn_result = None
             reply_text, reply_ok = "", False
             try:
-                await self._one_turn(prompt)
+                async with self._turn_scope():          # §changes: границы хода
+                    await self._one_turn(prompt)
                 # §reply: успех хода — берём последний awaited-результат; ok, только
                 # если это не ошибка/auth-слёт/rate-limit (иначе инициатору уедет
                 # пометка о неудаче, а не сырой текст ошибки).
@@ -1163,7 +1165,7 @@ class ClaudeSession(HedgehogToolHost):
             if msg.session_id:
                 self._set_session_id(msg.session_id)
             usage = msg.usage or {}
-            await self._publish("agent_done", {
+            done_frame = await self._publish("agent_done", {
                 "result": msg.result or "",
                 "usage": {
                     "input_tokens": usage.get("input_tokens", 0),
@@ -1179,6 +1181,8 @@ class ClaudeSession(HedgehogToolHost):
             # Хангов не добавляет: закрытие потока/ошибка ридера взводят
             # _turn_done в _reader_loop независимо.
             if awaited:
+                # §changes: afterId — agent_done ЭТОГО хода (трейлеры — нет)
+                self._note_agent_done(done_frame)
                 # §reply: запомнить результат ЭТОГО хода для on_result (воркер
                 # прочитает после _one_turn). Трейлеры (awaited=False) не пишут —
                 # результат хода не перезатрётся фоновым хвостом субагента.

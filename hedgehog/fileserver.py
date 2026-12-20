@@ -179,6 +179,10 @@ async def _download(request: web.Request) -> web.StreamResponse:
     files_dir = config.chats_dir / chat_id / "files"
     matches = sorted(files_dir.glob(f"{file_id}__*")) if files_dir.exists() else []
     if not matches:
+        # §changes (§24.9): копия большой версии файла хода (get_file_version)
+        export = config.data_dir / "changes" / chat_id / "export"
+        matches = sorted(export.glob(f"{file_id}__*")) if export.exists() else []
+    if not matches:
         raise web.HTTPNotFound(text="file not found")
     return web.FileResponse(matches[0])  # aiohttp сам обрабатывает Range
 

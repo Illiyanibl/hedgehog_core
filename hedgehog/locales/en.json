@@ -63,5 +63,10 @@
   "auth.changed": "The sign-in method changed; the current request was interrupted - send the message again",
   "auth.token_invalid": "Invalid token format",
   "cli.install_failed": "Could not install {cli}: {error}",
-  "auth.already_logged_in": "You are already signed in. If the token does not work, sign out (logout) and sign in again."
+  "auth.already_logged_in": "You are already signed in. If the token does not work, sign out (logout) and sign in again.",
+  "changes.disabled": "Changes tracking is disabled",
+  "changes.unavailable": "Changes are not tracked for this chat or turn",
+  "changes.history_gone": "This turn's changes are no longer stored",
+  "changes.not_found": "Change not found",
+  "changes.too_large": "The file is too large: its content is not stored"
 }

@@ -63,5 +63,10 @@
   "auth.changed": "El método de inicio de sesión cambió; la solicitud actual se interrumpió: envíe el mensaje de nuevo",
   "auth.token_invalid": "Formato de token no válido",
   "cli.install_failed": "No se pudo instalar {cli}: {error}",
-  "auth.already_logged_in": "Ya ha iniciado sesión. Si el token no funciona, cierre sesión (logout) y vuelva a iniciarla."
+  "auth.already_logged_in": "Ya ha iniciado sesión. Si el token no funciona, cierre sesión (logout) y vuelva a iniciarla.",
+  "changes.disabled": "El seguimiento de cambios está desactivado",
+  "changes.unavailable": "Los cambios no se rastrean para este chat o turno",
+  "changes.history_gone": "Los cambios de este turno ya no se guardan",
+  "changes.not_found": "Cambio no encontrado",
+  "changes.too_large": "El archivo es demasiado grande: su contenido no se guarda"
 }

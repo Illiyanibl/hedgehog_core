@@ -63,5 +63,10 @@
   "auth.changed": "Metode masuk berubah; permintaan saat ini dihentikan - kirim pesan lagi",
   "auth.token_invalid": "Format token tidak valid",
   "cli.install_failed": "Gagal memasang {cli}: {error}",
-  "auth.already_logged_in": "Anda sudah masuk. Jika token tidak berfungsi, keluar (logout) lalu masuk lagi."
+  "auth.already_logged_in": "Anda sudah masuk. Jika token tidak berfungsi, keluar (logout) lalu masuk lagi.",
+  "changes.disabled": "Pelacakan perubahan dinonaktifkan",
+  "changes.unavailable": "Perubahan tidak dilacak untuk obrolan atau giliran ini",
+  "changes.history_gone": "Perubahan giliran ini sudah tidak disimpan",
+  "changes.not_found": "Perubahan tidak ditemukan",
+  "changes.too_large": "Berkas terlalu besar: isinya tidak disimpan"
 }

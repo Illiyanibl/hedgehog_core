@@ -63,5 +63,10 @@
   "auth.changed": "La méthode de connexion a changé ; la requête en cours a été interrompue : renvoyez le message",
   "auth.token_invalid": "Format de jeton invalide",
   "cli.install_failed": "Impossible d'installer {cli} : {error}",
-  "auth.already_logged_in": "Vous êtes déjà connecté. Si le jeton ne fonctionne pas, déconnectez-vous (logout) puis reconnectez-vous."
+  "auth.already_logged_in": "Vous êtes déjà connecté. Si le jeton ne fonctionne pas, déconnectez-vous (logout) puis reconnectez-vous.",
+  "changes.disabled": "Le suivi des modifications est désactivé",
+  "changes.unavailable": "Les modifications ne sont pas suivies pour ce chat ou ce tour",
+  "changes.history_gone": "Les modifications de ce tour ne sont plus conservées",
+  "changes.not_found": "Modification introuvable",
+  "changes.too_large": "Le fichier est trop volumineux : son contenu n'est pas conservé"
 }

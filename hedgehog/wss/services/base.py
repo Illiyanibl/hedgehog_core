@@ -91,3 +91,11 @@ class UpdateHost(Protocol):
     hub: Hub
 
     async def _reply_or_broadcast(self, conn_id: int, frame: dict) -> None: ...
+
+
+class ChangesHost(Protocol):
+    """Что ChangesService берёт у сервера (в момент вызова)."""
+
+    config: Config
+    hub: Hub
+    store: ChatStore

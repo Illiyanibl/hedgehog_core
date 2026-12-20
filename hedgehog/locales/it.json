@@ -63,5 +63,10 @@
   "auth.changed": "Il metodo di accesso è cambiato; la richiesta in corso è stata interrotta: invia di nuovo il messaggio",
   "auth.token_invalid": "Formato del token non valido",
   "cli.install_failed": "Impossibile installare {cli}: {error}",
-  "auth.already_logged_in": "Accesso già effettuato. Se il token non funziona, esci (logout) e accedi di nuovo."
+  "auth.already_logged_in": "Accesso già effettuato. Se il token non funziona, esci (logout) e accedi di nuovo.",
+  "changes.disabled": "Il tracciamento delle modifiche è disattivato",
+  "changes.unavailable": "Le modifiche non sono tracciate per questa chat o questo turno",
+  "changes.history_gone": "Le modifiche di questo turno non sono più conservate",
+  "changes.not_found": "Modifica non trovata",
+  "changes.too_large": "Il file è troppo grande: il suo contenuto non viene conservato"
 }

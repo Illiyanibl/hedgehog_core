@@ -338,7 +338,8 @@ class AgentSessionBase(HedgehogToolHost):
             self._busy = True
             reply_text, reply_ok = "", False
             try:
-                reply_text, reply_ok = await self._turn(prompt)
+                async with self._turn_scope():          # §changes: границы хода
+                    reply_text, reply_ok = await self._turn(prompt)
             except asyncio.CancelledError:
                 on_result = None
                 raise

@@ -207,9 +207,11 @@ class AcpSessionBase(AgentSessionBase):
         try:
             await asyncio.wait({prompt_task, wait_evt},
                                return_when=asyncio.FIRST_COMPLETED)
+            cancel_sent = False
             if not prompt_task.done():         # прерывание новым сообщением
                 await client.notify("session/cancel",
                                     {"sessionId": self._session_id})
+                cancel_sent = True
                 try:
                     await asyncio.wait_for(asyncio.shield(prompt_task),
                                            self.INTERRUPT_TIMEOUT)
@@ -225,11 +227,14 @@ class AcpSessionBase(AgentSessionBase):
             if not prompt_task.done():
                 prompt_task.cancel()
         result = result or {}
+        # §changes: interrupted — только реальная отмена нашим session/cancel,
+        # которую CLI отработал (не таймаут отмены / смерть процесса)
+        self._turn_interrupted = cancel_sent and finished
         self._turn_finished(finished)
         text = "".join(self._turn_text)
         await self._inspect_turn_text(text)
         await self._flush_delta()
-        await self._publish("agent_done", {
-            "result": text, "usage": await self._usage(result, finished)})
+        self._note_agent_done(await self._publish("agent_done", {
+            "result": text, "usage": await self._usage(result, finished)}))
         self._agent_msg_id = new_ulid()
         return text, finished and result.get("stopReason") in ("end_turn", None)

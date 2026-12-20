@@ -141,7 +141,7 @@ class Config:
     # эти кадры ТОЛЬКО при наличии этого флага (иначе старый сервер → BAD_FRAME).
     capabilities: tuple[str, ...] = (
         "claude", "broker_shell", "picker", "netwait", "client_caps",
-        "i18n", "multi_cli")
+        "i18n", "multi_cli", "changes")
 
     # screen_snapshot aggregation window, seconds (broker overflow pattern)
     snapshot_interval: float = 0.08

@@ -70,6 +70,8 @@ from .services.cli_installer import CliInstallService
 from .services.models import ModelsRefresher
 from .services.neko import NekoController
 from .services.update import SERVER_COMMIT, UpdateController
+from .services.changes import ChangesService
+from ..core.tool_host import HedgehogToolHost
 
 log = structlog.get_logger("wss")
 
@@ -188,6 +190,8 @@ class HedgehogServer:
         self._stale_requests: dict[str, set[str]] = {}
         # §15: update_self (single-flight, фоновая задача, рестарт) — сервис.
         self.update_ctl = UpdateController(self)
+        # §changes (§24): файлы, изменённые за ход агента — сервис.
+        self.changes = ChangesService(self)
         # §cli-pins: присутствие CLI, фоновая установка и cli_status — сервис.
         self.cli_installer = CliInstallService(self)
         # §defer-clock: смещение часов Anthropic относительно локальных
@@ -201,7 +205,7 @@ class HedgehogServer:
         self._clock_offset_wall = 0.0
 
     _SERVICE_ATTRS = ("cli_auth", "cli_installer", "models_refresher",
-                      "neko_ctl", "update_ctl")
+                      "neko_ctl", "update_ctl", "changes")
 
     def __setattr__(self, name: str, value):
         # Запись имени, которое живёт в сервисе, создала бы на сервере тень,
@@ -486,6 +490,7 @@ class HedgehogServer:
         # §cli-pins: установки CLI — флаг отмены + отмена задач.
         await self.cli_installer.shutdown()
         await self.neko_ctl.shutdown()     # §17: догасить серверный MCP-проброс neko
+        await self.changes.shutdown()      # §changes: фоновые снимки/записи ходов
         await self.hub.aclose()          # backpressure: догасить close-задачи шины
 
     # ---------- §models: рефрешер/кэш моделей — ModelsRefresher ----------
@@ -717,6 +722,9 @@ class HedgehogServer:
         'list_chats': '_h_list_chats',
         'list_models': 'models_refresher._h_list_models',
         'create_chat': '_h_create_chat',
+        'get_changes_config': 'changes._h_get_changes_config',
+        'set_changes_config': 'changes._h_set_changes_config',
+        'clear_changes': 'changes._h_clear_changes',
     }
     _CHAT_ROUTES = {
         'delete_chat': '_h_delete_chat',
@@ -757,6 +765,9 @@ class HedgehogServer:
         'permission_response': '_h_permission_response',
         'picker_response': '_h_permission_response',
         'ui_response': '_h_permission_response',
+        'list_changes': 'changes._h_list_changes',
+        'get_file_diff': 'changes._h_get_file_diff',
+        'get_file_version': 'changes._h_get_file_version',
     }
 
     async def _route(self, conn_id: int, frame: ClientFrame):
@@ -921,6 +932,7 @@ class HedgehogServer:
                               projects_base=self.config.default_cwd)
             views_registry.clear_chat(self.config.data_dir, frame.chatId)  # §views
             handlers_registry.clear_chat(self.config.data_dir, frame.chatId)  # §handlers
+            await self.changes.forget_chat(frame.chatId)   # §changes: data/changes/<id>
             if self.scheduler is not None:   # §defer: не оставляем осиротевшие jobs
                 await self.scheduler.purge_chat(frame.chatId)
             log.info("chat.deleted", chat=frame.chatId, delete_cwd=p.delete_cwd)
@@ -2049,6 +2061,9 @@ class HedgehogServer:
         # если iOS уже прислал client_hello и подписался).
         if isinstance(session, AgentSession):
             session.set_client_caps(self.hub.caps_for_chat(meta.chatId))
+        # §changes: ходы агента — со снимками (терминал broker_shell — нет)
+        if isinstance(session, HedgehogToolHost):
+            session.attach_changes(self.changes)
         await session.start()
         return session
 
