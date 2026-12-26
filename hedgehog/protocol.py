@@ -55,6 +55,18 @@ class Err:
     CHANGES_UNAVAILABLE = "CHANGES_UNAVAILABLE"
     HISTORY_GONE = "HISTORY_GONE"
     NOT_FOUND = "NOT_FOUND"
+    # §changes этап 2 (§24.14): откат/правка текущей версии файла.
+    CONFLICT = "CONFLICT"
+    AGENT_BUSY = "AGENT_BUSY"
+    NO_PREVIOUS = "NO_PREVIOUS"
+    NOT_TEXT = "NOT_TEXT"
+    UNSAFE_PATH = "UNSAFE_PATH"
+    WRITE_FAILED = "WRITE_FAILED"
+    # §app_domain (§25): ввод не проходит 25.4 / Caddy недоступен (реестр
+    # сохранён) / имя занято другим портом (только инструментам агента).
+    INVALID_DOMAIN = "INVALID_DOMAIN"
+    CADDY_UNAVAILABLE = "CADDY_UNAVAILABLE"
+    ROUTE_CONFLICT = "ROUTE_CONFLICT"
 
 
 class BadFrame(Exception):
@@ -470,6 +482,23 @@ def _check_change_path(v: str) -> str:
     return v
 
 
+# ---------- §app_domain (§25): домен веб-приложений ----------
+
+class GetAppDomainPayload(_Payload):
+    """§25.3: recheck — перепроверить сейчас (сервер ограничивает частоту)."""
+    recheck: StrictBool = False
+
+
+class SetAppDomainPayload(_Payload):
+    """§25.3: domain обязателен; null — снять домен. Правила 25.4 проверяет
+    сервис (нарушение → INVALID_DOMAIN, а не BAD_FRAME)."""
+    domain: str | None = Field(max_length=2048)
+
+
+class DeleteAppRoutePayload(_Payload):
+    routeId: str = Field(min_length=1, max_length=64)
+
+
 class GetFileDiffPayload(_Payload):
     turnId: str = Field(pattern=_ULID)
     path: str
@@ -479,6 +508,25 @@ class GetFileDiffPayload(_Payload):
 
 class GetFileVersionPayload(GetFileDiffPayload):
     side: Literal["before", "after"]
+
+
+class GetFileStatePayload(_Payload):
+    """§24.14: текущее состояние файла (путь — из списка любого хранимого хода)."""
+    path: str
+
+    _path = field_validator("path")(_check_change_path)
+
+
+class RestorePreviousPayload(GetFileStatePayload):
+    """§24.14: сделать предыдущую версию текущей."""
+    expectRev: str = Field(min_length=1, max_length=64)
+    force: StrictBool = False
+
+
+class SaveCurrentPayload(RestorePreviousPayload):
+    """§24.14: записать content текущей версией. Размер (≤ 256 КБ UTF-8)
+    проверяет сервис — FILE_TOO_LARGE, не BAD_FRAME; содержимое не логируется."""
+    content: str
 
 
 # type → (payload-модель, нужен ли chatId в обёртке)
@@ -569,12 +617,21 @@ CLIENT_FRAME_TYPES: dict[str, tuple[type[_Payload], bool]] = {
     # в активный чат карточкой.
     "get_limits": (CliTypePayload, True),
     # §changes (§24): настройки/очистка — глобальные; список/diff/версия — per-chat
+    # §app_domain (§25): домен веб-приложений и их маршруты — глобальные
+    "get_app_domain": (GetAppDomainPayload, False),
+    "set_app_domain": (SetAppDomainPayload, False),
+    "list_app_routes": (EmptyPayload, False),
+    "delete_app_route": (DeleteAppRoutePayload, False),
     "get_changes_config": (EmptyPayload, False),
     "set_changes_config": (SetChangesConfigPayload, False),
     "clear_changes": (ClearChangesPayload, False),
     "list_changes": (ListChangesPayload, True),
     "get_file_diff": (GetFileDiffPayload, True),
     "get_file_version": (GetFileVersionPayload, True),
+    # §changes этап 2 (§24.14): откат и правка текущей версии файла
+    "get_file_state": (GetFileStatePayload, True),
+    "restore_previous": (RestorePreviousPayload, True),
+    "save_current": (SaveCurrentPayload, True),
 }
 
 

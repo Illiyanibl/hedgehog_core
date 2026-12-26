@@ -68,5 +68,17 @@
   "changes.unavailable": "Les modifications ne sont pas suivies pour ce chat ou ce tour",
   "changes.history_gone": "Les modifications de ce tour ne sont plus conservées",
   "changes.not_found": "Modification introuvable",
-  "changes.too_large": "Le fichier est trop volumineux : son contenu n'est pas conservé"
+  "changes.too_large": "Le fichier est trop volumineux : son contenu n'est pas conservé",
+  "changes.conflict": "Le fichier a changé sur le disque depuis son ouverture",
+  "changes.agent_busy": "L'agent travaille actuellement dans ce dossier — réessayez lorsqu'il aura terminé",
+  "changes.no_previous": "Il n'existe pas de version précédente de ce fichier",
+  "changes.not_text": "Le fichier n'est pas du texte UTF-8",
+  "changes.unsafe_path": "L'écriture à cet emplacement n'est pas sûre (lien symbolique ou fichier non ordinaire)",
+  "changes.write_failed": "Impossible d'écrire le fichier : {reason}",
+  "changes.edit_too_large": "Le fichier est trop volumineux pour cette action",
+  "changes.previous_gone": "La version précédente de ce fichier n'est plus conservée",
+  "app_domain.invalid_domain": "Ce n'est pas un nom de domaine valide",
+  "app_domain.rate_limited": "Trop de changements de domaine en 24 heures. Réessayez plus tard",
+  "app_domain.route_not_found": "Route de l'application introuvable",
+  "app_domain.caddy_unavailable": "Le serveur web (Caddy) est indisponible. La modification est enregistrée et sera appliquée dès son retour"
 }

@@ -71,6 +71,7 @@ from .services.models import ModelsRefresher
 from .services.neko import NekoController
 from .services.update import SERVER_COMMIT, UpdateController
 from .services.changes import ChangesService
+from .services.app_domain import AppDomainService
 from ..core.tool_host import HedgehogToolHost
 
 log = structlog.get_logger("wss")
@@ -192,6 +193,8 @@ class HedgehogServer:
         self.update_ctl = UpdateController(self)
         # §changes (§24): файлы, изменённые за ход агента — сервис.
         self.changes = ChangesService(self)
+        # §app_domain (§25): домен веб-приложений, их маршруты и Caddy — сервис.
+        self.app_domain = AppDomainService(self)
         # §cli-pins: присутствие CLI, фоновая установка и cli_status — сервис.
         self.cli_installer = CliInstallService(self)
         # §defer-clock: смещение часов Anthropic относительно локальных
@@ -205,7 +208,7 @@ class HedgehogServer:
         self._clock_offset_wall = 0.0
 
     _SERVICE_ATTRS = ("cli_auth", "cli_installer", "models_refresher",
-                      "neko_ctl", "update_ctl", "changes")
+                      "neko_ctl", "update_ctl", "changes", "app_domain")
 
     def __setattr__(self, name: str, value):
         # Запись имени, которое живёт в сервисе, создала бы на сервере тень,
@@ -491,6 +494,7 @@ class HedgehogServer:
         await self.cli_installer.shutdown()
         await self.neko_ctl.shutdown()     # §17: догасить серверный MCP-проброс neko
         await self.changes.shutdown()      # §changes: фоновые снимки/записи ходов
+        await self.app_domain.shutdown()   # §app_domain: фон проверок и слушатель ask
         await self.hub.aclose()          # backpressure: догасить close-задачи шины
 
     # ---------- §models: рефрешер/кэш моделей — ModelsRefresher ----------
@@ -590,7 +594,9 @@ class HedgehogServer:
                 "server_version": self.config.server_version,
                 "server_commit": SERVER_COMMIT,   # §update: HEAD для сверки с репо
                 "supported_v": list(self.config.protocol_versions),
-                "capabilities": list(self.config.capabilities),
+                # §25: app_domain — только когда Caddy включён и отвечает
+                "capabilities": list(self.config.capabilities) + (
+                    ["app_domain"] if self.app_domain.available else []),
                 # §cli-types: какие типы CLI-агентов умеет этот Ёžik (клиент
                 # покажет выбор только из них; старый клиент поле игнорит).
                 "cliTypes": list(cli_registry.legacy_visible_cli_types()),
@@ -725,6 +731,10 @@ class HedgehogServer:
         'get_changes_config': 'changes._h_get_changes_config',
         'set_changes_config': 'changes._h_set_changes_config',
         'clear_changes': 'changes._h_clear_changes',
+        'get_app_domain': 'app_domain._h_get_app_domain',
+        'set_app_domain': 'app_domain._h_set_app_domain',
+        'list_app_routes': 'app_domain._h_list_app_routes',
+        'delete_app_route': 'app_domain._h_delete_app_route',
     }
     _CHAT_ROUTES = {
         'delete_chat': '_h_delete_chat',
@@ -768,6 +778,9 @@ class HedgehogServer:
         'list_changes': 'changes._h_list_changes',
         'get_file_diff': 'changes._h_get_file_diff',
         'get_file_version': 'changes._h_get_file_version',
+        'get_file_state': 'changes._h_get_file_state',
+        'restore_previous': 'changes._h_restore_previous',
+        'save_current': 'changes._h_save_current',
     }
 
     async def _route(self, conn_id: int, frame: ClientFrame):
@@ -933,6 +946,7 @@ class HedgehogServer:
             views_registry.clear_chat(self.config.data_dir, frame.chatId)  # §views
             handlers_registry.clear_chat(self.config.data_dir, frame.chatId)  # §handlers
             await self.changes.forget_chat(frame.chatId)   # §changes: data/changes/<id>
+            await self.app_domain.forget_chat(frame.chatId)   # §25: маршруты остаются
             if self.scheduler is not None:   # §defer: не оставляем осиротевшие jobs
                 await self.scheduler.purge_chat(frame.chatId)
             log.info("chat.deleted", chat=frame.chatId, delete_cwd=p.delete_cwd)
@@ -2064,6 +2078,7 @@ class HedgehogServer:
         # §changes: ходы агента — со снимками (терминал broker_shell — нет)
         if isinstance(session, HedgehogToolHost):
             session.attach_changes(self.changes)
+            session.attach_apps(self.app_domain)   # §25: app_publish/unpublish/list
         await session.start()
         return session
 

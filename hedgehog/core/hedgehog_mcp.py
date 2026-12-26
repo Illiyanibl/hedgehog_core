@@ -848,13 +848,86 @@ def build_hedgehog_mcp(session):
     async def formula_mode(args: dict[str, Any]) -> dict[str, Any]:
         return _text(_FORMULA_HINT.get(session.formula_mode(), _FORMULA_HINT["text"]))
 
+    # §app_domain (§25.5): публикация веб-приложений по домену пользователя ---
+    def _app_result(v: dict) -> dict:
+        return _text(json.dumps(v, ensure_ascii=False))
+
+    async def _app_call(fn) -> dict:
+        from .app_ingress import AppError
+        if getattr(session, "_apps", None) is None:
+            return _app_result({"error": {
+                "code": "UNAVAILABLE", "message": "app publishing is unavailable"}})
+        try:
+            return _app_result(await fn(session._apps))
+        except AppError as e:
+            return _app_result({"error": {"code": e.code, "message": e.message,
+                                          **e.extra}})
+
+    @tool(
+        "app_publish",
+        "Publish a web app that is ALREADY RUNNING on this server under the "
+        "user's domain with HTTPS: https://<name>.<domain>, or the domain root "
+        "https://<domain> when name is omitted (only do that when the user "
+        "explicitly wants the root). port — the port of the DOCKER HOST the "
+        "app's container publishes, 8000-8099 only (e.g. `docker run -p "
+        "8001:80`); bind it on all interfaces, not 127.0.0.1. name — one DNS "
+        "label (letters, digits, '-'). Returns JSON {routeId, url, host, port, "
+        "status}; the TLS certificate is issued automatically on first request "
+        "(may take up to a minute). Calling again with the same name and port "
+        "is a no-op. Errors come back as {error:{code,message}}: NO_DOMAIN — no "
+        "domain is configured: ask the USER to set one in the server settings "
+        "of the app (you cannot set or change the domain); BAD_PORT; BAD_NAME; "
+        "ROUTE_CONFLICT — the name is already published to another port "
+        "(app_unpublish it first); RATE_LIMITED — too many routes/new hosts "
+        "(see retryAt, epoch seconds). Use app_list to see the domain, its DNS "
+        "status and existing routes.",
+        {"type": "object",
+         "properties": {
+             "port": {"type": "integer"},
+             "name": {"type": "string"},
+         },
+         "required": ["port"]},
+    )
+    async def app_publish(args: dict[str, Any]) -> dict[str, Any]:
+        return await _app_call(lambda apps: apps.publish(
+            session.meta.chatId, args.get("port"), args.get("name")))
+
+    @tool(
+        "app_unpublish",
+        "Remove a published web app route (see app_publish). target — the "
+        "routeId or the host (e.g. 'shop.example.com') from app_list. The app "
+        "container itself is NOT stopped. Returns JSON {routeId, host, status} "
+        "or {error:{code:'NOT_FOUND',...}}.",
+        {"target": str},
+    )
+    async def app_unpublish(args: dict[str, Any]) -> dict[str, Any]:
+        target = str(args.get("target") or args.get("routeId")
+                     or args.get("host") or "")
+        return await _app_call(lambda apps: apps.unpublish(target))
+
+    @tool(
+        "app_list",
+        "List web apps published under the user's domain (see app_publish). "
+        "Returns JSON {domain, domainStatus, wildcardDns, portRange, limit, "
+        "routes:[{routeId, name, host, url, port, chatId, active, certStatus, "
+        "upstreamOk, ...}]}. domain null — no domain configured (ask the user "
+        "to set it in the server settings). wildcardDns false — every new "
+        "subdomain needs its own DNS record pointing at this server: tell the "
+        "user. upstreamOk false — nothing answers on that port.",
+        {})
+    async def app_list(args: dict[str, Any]) -> dict[str, Any]:
+        async def _list(apps):
+            return apps.list_for_agent()
+        return await _app_call(_list)
+
     tools = [attach_file, ask_ui, ui_open, ui_update, ui_close,
              ui_current, ui_reopen, ui_drawing,
              handler_register, handler_list, handler_unregister,
              handler_call, kv_set, kv_get, notify,
              schedule_add, remind, schedule_list, schedule_cancel,
              artifact_put, artifact_get, artifact_list,
-             list_chats, send_to_chat, generate_image, formula_mode]
+             list_chats, send_to_chat, generate_image, formula_mode,
+             app_publish, app_unpublish, app_list]
     # §ctl: один источник правды — ровно те же хендлеры, что и нативный MCP,
     # доступны локальной «ручке» (ctl_server → Bash-клиент), чтобы модель за
     # шлюзом-коверкателем имён звала их через Bash. SdkMcpTool.handler — та же

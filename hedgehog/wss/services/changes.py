@@ -8,7 +8,15 @@ diff и версии «до/после».
   baseInexact), finish_turn — снимок «после», запись хода, квоты и кадр
   turn_changes (возвращает задачу; при отмене хода она доезжает фоном);
 - хендлеры кадров get/set_changes_config, clear_changes, list_changes,
-  get_file_diff, get_file_version.
+  get_file_diff, get_file_version;
+- этап 2 (§24.14): get_file_state, restore_previous, save_current — откат и
+  правка ТЕКУЩЕЙ версии файла. Запись идёт не через очередь воркера: под
+  замком хранилища чата, «воротами» папки (enter_turn/exit_turn — ход агента
+  не начнётся посреди записи, а при идущем ходе запись получит AGENT_BUSY;
+  папки-предки/потомки считаются той же папкой) и замком realpath(cwd).
+  Присланное содержимое не логируется и не журналируется; file_state,
+  file_diff, file_version уходят без маскировки секретов (redact=False):
+  клиент правит и сохраняет именно то, что лежит на диске.
 
 Синхронный движок (core/changes_engine.py) — только через asyncio.to_thread.
 Снимки идут под замком чата (одно хранилище — одна запись за раз) и замком
@@ -46,8 +54,17 @@ log = structlog.get_logger("changes")
 DEFAULT_CONFIG = {"enabled": True, "maxTurns": 3, "maxMB": 25}
 CONFIG_FILE = "changes_config.json"
 EXPORT_SWEEP_INTERVAL = 3600.0
+EDIT_SEEN_TTL = 600.0                   # §24.14: память о выполненных записях
+EDIT_SEEN_MAX = 256
 SHUTDOWN_WAIT = 5.0
 _SAFE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _same_folder(a: str, b: str) -> bool:
+    """Папки совпадают или одна лежит внутри другой (обе — realpath)."""
+    a, b = a.rstrip("/") or "/", b.rstrip("/") or "/"
+    return (a == b or a == "/" or b == "/" or a.startswith(b + "/")
+            or b.startswith(a + "/"))
 
 
 def load_config(data_dir: Path) -> dict:
@@ -104,6 +121,14 @@ class ChangesService:
         # периодическая уборка копий больших версий (TTL 24 ч), ленивый старт
         self._janitor: asyncio.Task | None = None
         self._closing = False                   # shutdown: новых ходов нет
+        # §24.14: «ворота» папок — идущие ручные записи (realpath(cwd) → future
+        # конца записи): ход агента в той же/вложенной/объемлющей папке на
+        # входе ждёт; счётчик идущих ходов по чатам (AGENT_BUSY)
+        self._edits: dict[str, asyncio.Future] = {}
+        self._running: dict[str, int] = {}
+        # выполненные записи по (chatId, id кадра): повтор кадра (ресенд после
+        # обрыва) не откатывает второй шаг — отвечаем текущим состоянием
+        self._edit_seen: dict[tuple[str, str], float] = {}
 
     # прокси на хост
     @property
@@ -157,6 +182,8 @@ class ChangesService:
         return task
 
     def _ensure_janitor(self) -> None:
+        if self._closing:                # shutdown: уборку не перезапускаем
+            return
         if self._janitor is None or self._janitor.done():
             self._janitor = self._spawn(self._janitor_loop())
 
@@ -204,6 +231,34 @@ class ChangesService:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     # ---------- регистратор хода (зовёт _turn_scope сессии) ----------
+
+    async def _wait_edits(self, real: str) -> None:
+        """Дождаться конца ручных записей в той же/вложенной/объемлющей папке.
+        После возврата (без await) таких записей нет."""
+        while True:
+            fut = next((f for r, f in self._edits.items()
+                        if _same_folder(r, real)), None)
+            if fut is None:
+                return
+            await asyncio.shield(fut)
+
+    async def enter_turn(self, chat_id: str, cwd: str) -> str:
+        """§24.14: ход агента входит в папку. Если в ней (или во вложенной/
+        объемлющей) прямо сейчас идёт ручная запись — дождаться её конца.
+        Работает и при выключенных «Изменениях». Между ожиданием ворот и
+        счётчиком нет await: запись, закрывшая ворота следом, уже увидит ход
+        (AGENT_BUSY)."""
+        real = await asyncio.to_thread(os.path.realpath, cwd or "/")
+        await self._wait_edits(real)
+        self._running[chat_id] = self._running.get(chat_id, 0) + 1
+        return chat_id
+
+    def exit_turn(self, chat_id: str) -> None:
+        n = self._running.get(chat_id, 0) - 1
+        if n > 0:
+            self._running[chat_id] = n
+        else:
+            self._running.pop(chat_id, None)
 
     async def begin_turn(self, chat_id: str, cwd: str) -> _Turn | None:
         if (not self.enabled or self._closing or not chat_id
@@ -462,9 +517,10 @@ class ChangesService:
 
     # ---------- кадры: чтение ----------
 
-    async def _err(self, conn_id, frame, code: str, key: str) -> None:
+    async def _err(self, conn_id, frame, code: str, key: str, **args) -> None:
         await self.hub.send_global(conn_id, make_error(
-            code, i18n.Msg(key), chat_id=frame.chatId, related=frame.id))
+            code, i18n.Msg(key, **args), chat_id=frame.chatId,
+            related=frame.id))
 
     async def _h_list_changes(self, conn_id, frame, p, meta):
         if meta.addressee != "claude":
@@ -472,6 +528,7 @@ class ChangesService:
                             "changes.unavailable")
             return
         payload: dict[str, Any] = {"chatId": frame.chatId,
+                                   "related": frame.id,
                                    "enabled": self.enabled,
                                    "turns": [], "oldestTurnId": None}
         # выключено — снимков нет, но сохранённая история отдаётся
@@ -539,8 +596,9 @@ class ChangesService:
                 return
         await self.hub.send_global(conn_id, make_frame("file_diff", {
             "chatId": frame.chatId, "turnId": p.turnId, "path": p.path,
-            "diff": diff, "truncated": truncated,
-            "binary": bool(entry.get("binary"))}, frame.chatId))
+            "related": frame.id, "diff": diff, "truncated": truncated,
+            "binary": bool(entry.get("binary"))}, frame.chatId),
+            redact=False)                  # §24: содержимое — как есть
 
     async def _h_get_file_version(self, conn_id, frame, p, meta):
         r = await self._resolve(conn_id, frame, p, meta)
@@ -550,7 +608,7 @@ class ChangesService:
         sha = entry.get("_a") if p.side == "before" else entry.get("_b")
         out: dict[str, Any] = {
             "chatId": frame.chatId, "turnId": p.turnId, "path": p.path,
-            "side": p.side, "exists": bool(sha),
+            "related": frame.id, "side": p.side, "exists": bool(sha),
             "symlink": bool(entry.get("symlink"))}
         if sha:
             try:
@@ -580,7 +638,7 @@ class ChangesService:
                     self._export_file, store, sha, p.side, turn["turnId"],
                     src, data))
         await self.hub.send_global(conn_id, make_frame(
-            "file_version", out, frame.chatId))
+            "file_version", out, frame.chatId), redact=False)
 
     @staticmethod
     def _export_file(store: ce.ChangeStore, sha: str, side: str,
@@ -593,3 +651,375 @@ class ChangesService:
         return {"fileId": file_id, "name": name,
                 "mime": mimetypes.guess_type(name)[0]
                 or "application/octet-stream"}
+
+    # ---------- этап 2 (§24.14): откат и правка текущей версии ----------
+
+    async def _busy(self, real: str, chat_id: str) -> bool:
+        """Идёт ход агента в этом чате или в любом чате, чья папка — та же,
+        вложенная или объемлющая (по realpath(cwd)): считаются ходы внутри
+        _turn_scope, незаписанные (фоновые) концы ходов и занятые/с непустой
+        очередью сессии агентов."""
+        metas = [(m.chatId, m.cwd) for m in self.store.list()
+                 if m.addressee == "claude"]
+
+        def same() -> set[str]:
+            return {cid for cid, cwd in metas
+                    if cwd and _same_folder(os.path.realpath(cwd), real)}
+        ids = await asyncio.to_thread(same) | {chat_id}
+        sessions = self.host.sessions
+        for cid in ids:
+            if self._running.get(cid) or self._active.get(cid):
+                return True
+            s = sessions.get(cid)
+            if (s is not None and hasattr(s, "attach_changes")
+                    and getattr(s, "status", "idle") == "busy"):
+                return True
+        return False
+
+    async def _edit_ctx(self, conn_id, frame, meta):
+        """(store, real) или None — ошибка уже отправлена."""
+        try:
+            if meta.addressee != "claude" or not ce.git_available():
+                raise ce.Unavailable("chat")
+            real = await asyncio.to_thread(
+                ce.check_cwd, meta.cwd, self.config.data_dir)
+        except ce.Unavailable:
+            await self._err(conn_id, frame, Err.CHANGES_UNAVAILABLE,
+                            "changes.unavailable")
+            return None
+        return self._store_for(frame.chatId), real
+
+    @staticmethod
+    def _locate(store: ce.ChangeStore, real: str, path: str):
+        """(chain, disk, manifest) или _Refuse. Синхронно (поток)."""
+        if not store.exists():
+            raise _Refuse(Err.NOT_FOUND, "changes.not_found")
+        chain = store.file_chain(path)
+        if chain is None:
+            raise _Refuse(Err.NOT_FOUND, "changes.not_found")
+        m = store.load_manifest()
+        if m.get("cwd") and m.get("cwd") != real:
+            raise _Refuse(Err.HISTORY_GONE, "changes.history_gone")
+        try:
+            disk = ce.read_disk(real, path)
+        except ce.Unavailable:
+            raise _Refuse(Err.CHANGES_UNAVAILABLE,
+                          "changes.unavailable") from None
+        return chain, disk, m
+
+    @staticmethod
+    def _previous(chain: ce.Chain, disk: ce.DiskFile) -> ce.Version | None:
+        """Версия «Было»: при дрейфе (диск ≠ версия в позиции) — сама версия
+        в позиции, иначе — версия перед ней."""
+        if chain.pos < 0:
+            return None
+        cur = chain.versions[chain.pos]
+        if cur.sha != disk.sha:
+            return cur
+        return chain.versions[chain.pos - 1] if chain.pos > 0 else None
+
+    def _prev_of(self, store, chain, disk) -> ce.Version | None:
+        pv = self._previous(chain, disk)
+        if pv is not None:
+            store.settle_large(pv)
+        return pv
+
+    def _ver(self, store: ce.ChangeStore, path: str, data: bytes | None, *,
+             rev: str, exists: bool, size: int, large: bool, symlink: bool,
+             sha: str | None, side: str, turn: str) -> dict:
+        v: dict[str, Any] = {"rev": rev, "exists": exists, "size": size,
+                             "binary": False, "tooLarge": large,
+                             "symlink": symlink, "eol": None, "bom": False}
+        if data is None:
+            return v
+        v["binary"] = b"\0" in data
+        text = None
+        if not v["binary"]:
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                text = None
+        if text is not None:
+            v["bom"] = data.startswith(b"\xef\xbb\xbf")
+            crlf = data.count(b"\r\n")
+            lf = data.count(b"\n")
+            v["eol"] = (None if not lf else "crlf" if crlf == lf
+                        else "lf" if not crlf else "mixed")
+        v["_text"] = text is not None
+        if text is not None and len(data) <= ce.INLINE_MAX:
+            v["content"] = text
+        elif sha:
+            v.update(self._export_file(store, sha, side, turn, path, data))
+        return v
+
+    def _state_sync(self, store: ce.ChangeStore, real: str, path: str) -> dict:
+        """Состояние файла (поток, под замком хранилища). Внутренние поля с
+        «_» снимает вызывающий."""
+        chain, disk, m = self._locate(store, real, path)
+        at = chain.versions[chain.pos] if chain.pos >= 0 else None
+        cur = self._ver(
+            store, path, disk.blob if not disk.large else None, rev=disk.rev,
+            exists=disk.exists, size=disk.size, large=disk.large,
+            symlink=disk.symlink, sha=disk.sha, side="after", turn="disk")
+        if at is not None and at.sha == disk.sha and at.turn_id:
+            cur.update(turnId=at.turn_id, kind=at.kind)
+        pv = self._prev_of(store, chain, disk)
+        prev = None
+        pdata = None
+        if pv is not None:
+            if pv.sha and not pv.large:
+                try:
+                    pdata = store.read_blob(pv.sha)
+                except ce.GitError:
+                    pv = None                    # вытеснена между чтением и git
+        if pv is not None:
+            prev = self._ver(
+                store, path, pdata, rev=pv.rev, exists=pv.sha is not None,
+                size=len(pdata) if pdata is not None else 0, large=pv.large,
+                symlink=pv.is_link, sha=pv.sha, side=pv.side,
+                turn=pv.src_turn)
+            if pv.turn_id:
+                prev.update(turnId=pv.turn_id, kind=pv.kind)
+        diff, cut = "", False
+        if (prev is not None and not disk.large and not disk.symlink
+                and not disk.unsafe and not pv.large and not pv.is_link
+                and not cur["binary"] and not prev["binary"]):
+            try:
+                a = pv.sha
+                b = store._write_blob(disk.blob) if disk.blob is not None \
+                    else None
+                diff, cut = store.blob_diff(a, b, path)
+            except (ce.GitError, OSError):
+                diff, cut = "", False
+        reason = None
+        if not store.ensure_index():             # без содержимого / индекс не собрать
+            reason = "CHANGES_UNAVAILABLE"
+        elif disk.symlink or disk.unsafe:
+            reason = "SYMLINK"
+        elif disk.large or disk.size > ce.INLINE_MAX:
+            reason = "FILE_TOO_LARGE"
+        elif disk.exists and not cur.get("_text"):
+            reason = "NOT_TEXT"
+        elif chain.pos < 0:
+            reason = "NO_HISTORY"
+        for v in (cur, prev):
+            if v is not None:
+                v.pop("_text", None)
+        return {"current": cur, "previous": prev, "diff": diff,
+                "diffTruncated": cut, "_reason": reason}
+
+    async def _state(self, frame, store, real, path, busy: bool) -> dict:
+        """Кадр file_state (считается под замком хранилища; отправка — после)."""
+        st = await asyncio.to_thread(self._state_sync, store, real, path)
+        reason = st.pop("_reason")
+        if not self.enabled:
+            reason = "CHANGES_DISABLED"
+        elif busy:
+            reason = "AGENT_BUSY"
+        payload = {"chatId": frame.chatId, "path": path, "related": frame.id,
+                   **st, "editable": reason is None}
+        if reason is not None:
+            payload["reason"] = reason
+        self._ensure_janitor()
+        return make_frame("file_state", payload, frame.chatId)
+
+    async def _reply(self, conn_id, frame, out) -> None:
+        """file_state — без маскировки секретов (redact=False): клиент правит
+        и сохраняет это содержимое, «***» вместо ключа ушло бы в файл."""
+        if isinstance(out, _Refuse):
+            await self._err(conn_id, frame, out.code, out.key, **out.kw)
+        else:
+            await self.hub.send_global(conn_id, out, redact=False)
+
+    async def _h_get_file_state(self, conn_id, frame, p, meta):
+        ctx = await self._edit_ctx(conn_id, frame, meta)
+        if ctx is None:
+            return
+        store, real = ctx
+        busy = await self._busy(real, frame.chatId)
+        try:
+            async with self._store_lock(frame.chatId):
+                out = await self._state(frame, store, real, p.path, busy)
+        except _Refuse as r:
+            out = r
+        await self._reply(conn_id, frame, out)
+
+    async def _h_restore_previous(self, conn_id, frame, p, meta):
+        await self._edit(conn_id, frame, p, meta, "restore", None)
+
+    async def _h_save_current(self, conn_id, frame, p, meta):
+        try:
+            data = p.content.encode("utf-8")
+        except UnicodeEncodeError:               # одиночные суррогаты
+            data = None
+        if data is None or b"\0" in data:
+            await self._err(conn_id, frame, Err.NOT_TEXT, "changes.not_text")
+            return
+        if len(data) > ce.INLINE_MAX:
+            await self._err(conn_id, frame, Err.FILE_TOO_LARGE,
+                            "changes.edit_too_large")
+            return
+        await self._edit(conn_id, frame, p, meta, "save", data)
+
+    async def _edit(self, conn_id, frame, p, meta, op: str,
+                    data: bytes | None) -> None:
+        if not self.enabled:
+            await self._err(conn_id, frame, Err.CHANGES_DISABLED,
+                            "changes.disabled")
+            return
+        if self._closing:                # сервер останавливается: не начинаем
+            await self._err(conn_id, frame, Err.CHANGES_UNAVAILABLE,
+                            "changes.unavailable")
+            return
+        ctx = await self._edit_ctx(conn_id, frame, meta)
+        if ctx is None:
+            return
+        # отдельной задачей под shield: отмена хендлера (обрыв соединения)
+        # не бросает запись посередине; shutdown её дожидается (_tasks)
+        task = self._spawn(self._edit_run(conn_id, frame, p, op, data, *ctx))
+        await asyncio.shield(task)
+
+    def _seen(self, key: tuple[str, str]) -> bool:
+        now = time.monotonic()
+        if len(self._edit_seen) > EDIT_SEEN_MAX:
+            self._edit_seen = {k: t for k, t in self._edit_seen.items()
+                               if now - t < EDIT_SEEN_TTL}
+            while len(self._edit_seen) > EDIT_SEEN_MAX:
+                self._edit_seen.pop(next(iter(self._edit_seen)))
+        t = self._edit_seen.get(key)
+        return t is not None and now - t < EDIT_SEEN_TTL
+
+    async def _edit_run(self, conn_id, frame, p, op: str, data: bytes | None,
+                        store: ce.ChangeStore, real: str) -> None:
+        """Общий путь отката/сохранения. Порядок замков: хранилище чата →
+        ворота папки → realpath(cwd) (снимки берут хранилище → cwd; ход агента
+        ворота не удерживает) — взаимной блокировки нет. Клиенту отвечаем
+        ПОСЛЕ отпускания замков; turn_changes и квота от ответа не зависят."""
+        chat_id = frame.chatId
+        turn_id = new_ulid()
+        t0 = time.monotonic()
+        rec = None
+        # повтор распознаём только по непустому id кадра
+        key = (chat_id, frame.id) if frame.id else None
+        try:
+            async with self._store_lock(chat_id):
+                if key is None or not self._seen(key):   # повтор — без записи
+                    await self._wait_edits(real)
+                    fut = asyncio.get_running_loop().create_future()
+                    self._edits[real] = fut      # ворота закрыты (без await)
+                    try:
+                        if await self._busy(real, chat_id):
+                            raise _Refuse(Err.AGENT_BUSY, "changes.agent_busy")
+                        async with self._cwd_lock(real):
+                            rec, info = await asyncio.to_thread(
+                                self._edit_sync, store, real, p.path, op,
+                                data, p.expectRev, p.force, turn_id)
+                    finally:
+                        self._edits.pop(real, None)
+                        fut.set_result(None)
+                    if key is not None:
+                        self._edit_seen[key] = time.monotonic()
+                    log.info("changes.manual", chat=chat_id, op=op,
+                             forced=bool(p.force), recorded=rec is not None,
+                             ms=int((time.monotonic() - t0) * 1000), **info)
+                # занятость — настоящая: пока шла запись (или к повтору
+                # кадра), в папке мог встать в очередь ход агента
+                out = await self._state(frame, store, real, p.path,
+                                        await self._busy(real, chat_id))
+        except _Refuse as r:
+            out = r
+        if rec is not None:
+            self._spawn(self._quota(chat_id))
+            if self.store.get(chat_id) is not None:
+                try:
+                    await self.hub.publish(chat_id, "turn_changes", {
+                        "chatId": chat_id, "turnId": turn_id, "afterId": None,
+                        "count": rec["count"], "adds": rec["adds"],
+                        "dels": rec["dels"], "flags": rec["flags"]})
+                except Exception as e:  # noqa: BLE001
+                    log.warning("changes.publish_failed", chat=chat_id,
+                                err=type(e).__name__)
+        await self._reply(conn_id, frame, out)
+
+    def _edit_sync(self, store: ce.ChangeStore, real: str, path: str, op: str,
+                   data: bytes | None, expect: str, force: bool,
+                   turn_id: str) -> tuple[dict | None, dict]:
+        """Проверки + запись на диск + ручной ход (поток, под всеми замками).
+        (запись хода | None, поля для лога — только размеры и rev)."""
+        chain, disk, m = self._locate(store, real, path)
+        if not store.ensure_index():             # пропавший индекс пересобирается
+            raise _Refuse(Err.CHANGES_UNAVAILABLE, "changes.unavailable")
+        if disk.symlink or disk.unsafe:
+            raise _Refuse(Err.UNSAFE_PATH, "changes.unsafe_path")
+        if disk.large:
+            # > 2 МБ: содержимое не читается и в хранилище легла бы заглушка —
+            # перезапись (в т. ч. с force) уничтожила бы файл безвозвратно
+            raise _Refuse(Err.FILE_TOO_LARGE, "changes.edit_too_large")
+        if not force and expect != disk.rev:
+            raise _Refuse(Err.CONFLICT, "changes.conflict")
+        exec_bit: bool | None = None
+        if op == "restore":
+            pv = self._prev_of(store, chain, disk)
+            if pv is None:
+                if chain.gone:
+                    raise _Refuse(Err.HISTORY_GONE, "changes.previous_gone")
+                raise _Refuse(Err.NO_PREVIOUS, "changes.no_previous")
+            if pv.is_link:
+                raise _Refuse(Err.UNSAFE_PATH, "changes.unsafe_path")
+            if pv.large:
+                raise _Refuse(Err.FILE_TOO_LARGE, "changes.edit_too_large")
+            if pv.sha is None:
+                data = None
+            else:
+                try:
+                    data = store.read_blob(pv.sha)
+                except ce.GitError:
+                    raise _Refuse(Err.HISTORY_GONE,
+                                  "changes.previous_gone") from None
+                if pv.mode in (ce.MODE_FILE, ce.MODE_EXEC):
+                    exec_bit = pv.mode == ce.MODE_EXEC
+        new_sha = ce.blob_sha(data) if data is not None else None
+        info = {"size": len(data) if data is not None else 0,
+                "rev": (new_sha or "absent")[:12], "was": disk.rev[:12]}
+        if new_sha == disk.sha and (
+                exec_bit is None or new_sha is None
+                or disk.gmode == (ce.MODE_EXEC if exec_bit else ce.MODE_FILE)):
+            return None, info                    # на диске уже это содержимое
+        # обе стороны — в хранилище ДО записи на диск: если не вышло, диск не
+        # трогаем (содержимое, которое сейчас на диске, не должно пропасть)
+        try:
+            if disk.blob is not None:
+                store._write_blob(disk.blob)
+            if data is not None:
+                store._write_blob(data)
+        except Exception as e:  # noqa: BLE001
+            log.warning("changes.manual_store_failed", err=type(e).__name__)
+            raise _Refuse(Err.WRITE_FAILED, "changes.write_failed",
+                          reason="store") from None
+        try:
+            st = ce.write_disk(real, path, data, exec_bit=exec_bit)
+        except ce.UnsafePath:
+            raise _Refuse(Err.UNSAFE_PATH, "changes.unsafe_path") from None
+        except ce.WriteFailed as e:
+            raise _Refuse(Err.WRITE_FAILED, "changes.write_failed",
+                          reason=e.reason) from None
+        try:
+            after_mode = ce._git_mode(st.st_mode) if st is not None else None
+            return store.record_manual(
+                path, turn_id, op, (disk.sha, disk.gmode),
+                (new_sha, after_mode), st, before_large=disk.large), info
+        except Exception as e:  # noqa: BLE001
+            # файл записан, ход — нет: индекс пересобирается из манифеста
+            # (правка всплывёт дрейфом); не вышло — соберёт следующая запись
+            # или снимок
+            log.warning("changes.manual_record_failed", err=type(e).__name__)
+            store.rebuild_index()
+            return None, info
+
+
+class _Refuse(Exception):
+    """Отказ с кодом ошибки протокола и ключом сообщения."""
+
+    def __init__(self, code: str, key: str, **args):
+        super().__init__(code)
+        self.code, self.key, self.kw = code, key, args

@@ -10,4 +10,13 @@ dependencies = [
     "claude-agent-sdk==0.2.182",
     "aiohttp>=3.10",
     "cryptography>=42.0",
+    "dnspython>=2.6",
+    "idna>=3.6",
 ]
+
+# Файлы данных пакета: снимок Public Suffix List (§25), каталоги i18n, пины.
+[tool.setuptools.packages.find]
+include = ["hedgehog*"]
+
+[tool.setuptools.package-data]
+hedgehog = ["psl/*.dat", "locales/*.json", "compat.json"]

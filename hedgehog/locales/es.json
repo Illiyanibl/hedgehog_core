@@ -68,5 +68,17 @@
   "changes.unavailable": "Los cambios no se rastrean para este chat o turno",
   "changes.history_gone": "Los cambios de este turno ya no se guardan",
   "changes.not_found": "Cambio no encontrado",
-  "changes.too_large": "El archivo es demasiado grande: su contenido no se guarda"
+  "changes.too_large": "El archivo es demasiado grande: su contenido no se guarda",
+  "changes.conflict": "El archivo ha cambiado en el disco desde que se abrió",
+  "changes.agent_busy": "El agente está trabajando en esta carpeta ahora mismo: inténtalo de nuevo cuando termine",
+  "changes.no_previous": "No hay una versión anterior de este archivo",
+  "changes.not_text": "El archivo no es texto UTF-8",
+  "changes.unsafe_path": "No es seguro escribir en esta ruta (enlace simbólico o no es un archivo normal)",
+  "changes.write_failed": "No se pudo escribir el archivo: {reason}",
+  "changes.edit_too_large": "El archivo es demasiado grande para esta acción",
+  "changes.previous_gone": "La versión anterior de este archivo ya no está almacenada",
+  "app_domain.invalid_domain": "No es un nombre de dominio válido",
+  "app_domain.rate_limited": "Demasiados cambios de dominio en 24 horas. Inténtalo más tarde",
+  "app_domain.route_not_found": "Ruta de la aplicación no encontrada",
+  "app_domain.caddy_unavailable": "El servidor web (Caddy) no está disponible. El cambio se ha guardado y se aplicará cuando vuelva a funcionar"
 }

@@ -81,6 +81,9 @@ async def _amain():
     )
     server.scheduler = scheduler
     await scheduler.start()
+    # §app_domain (§25): домен из env, внутренний слушатель ask для Caddy и
+    # фоновая сверка Caddy с реестром маршрутов.
+    await server.app_domain.start()
     # §ctl: локальная «ручка» MCP-тулов (unix-сокет в data_dir) — чтобы модель
     # за шлюзом-коверкателем имён (omniroute) звала тулы через Bash. Сессии
     # регистрируются в ней по токену при старте клиента. См. core/ctl_server.py.

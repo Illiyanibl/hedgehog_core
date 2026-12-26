@@ -8,7 +8,7 @@
 #   hedgehog     — сам Ёжик (WS :8765, файлы :8767). Ходит в docker через прокси.
 #   caddy        — ingress :80/:443 с on-demand TLS. Простаивает, пока у сервера
 #                  нет домена (приложения доступны по IP:port). Есть домен —
-#                  агент регистрирует маршруты через admin API Caddy.
+#                  Ёжик сам приводит конфиг Caddy к реестру маршрутов (§25).
 #
 # Порты хоста параметризуются через deploy/.env (bootstrap.sh их выставляет).
 
@@ -46,7 +46,9 @@ services:
       dockerfile: deploy/Dockerfile
     image: hedgehog:local
     restart: unless-stopped
-    depends_on: [socket-proxy]
+    # caddy — раньше Ёжика: возможность app_domain объявляется, только если
+    # admin API Caddy ответил (§25).
+    depends_on: [socket-proxy, caddy]
     environment:
       DOCKER_HOST: tcp://socket-proxy:2375
       HEDGEHOG_HOST: 0.0.0.0
@@ -64,6 +66,11 @@ services:
       # Публичный адрес сервера — чтобы Ёжик сообщал «открой http://SERVER_IP:PORT».
       SERVER_IP: ${SERVER_IP:-127.0.0.1}
       APPS_VOLUME: hedgehog-apps
+      # §25: admin API Caddy (имя сервиса compose; off — не управлять Caddy) и
+      # необязательный домен приложений (применяется при старте, если домен ещё
+      # не задан). Внутренний порт 8768 (ask для Caddy) в ports НЕ добавлять.
+      HEDGEHOG_CADDY_ADMIN: ${HEDGEHOG_CADDY_ADMIN-http://caddy:2019}
+      HEDGEHOG_APP_DOMAIN: ${HEDGEHOG_APP_DOMAIN:-}
     ports:
       - "${HEDGEHOG_WS_PORT:-8765}:8765"
       - "${HEDGEHOG_FILE_PORT:-8767}:8767"
@@ -80,6 +87,8 @@ services:
       - "${CADDY_HTTPS_PORT:-443}:443"
     volumes:
       - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      # свои сайты администратора: ./caddy/sites/*.caddy (каталог не в git)
+      - ./caddy/sites:/etc/caddy/sites:ro
       - caddy-data:/data
       - caddy-config:/config
     networks: [internal, edge]

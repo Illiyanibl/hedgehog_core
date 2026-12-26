@@ -68,5 +68,17 @@
   "changes.unavailable": "Änderungen werden für diesen Chat oder Zug nicht verfolgt",
   "changes.history_gone": "Die Änderungen dieses Zugs sind nicht mehr gespeichert",
   "changes.not_found": "Änderung nicht gefunden",
-  "changes.too_large": "Die Datei ist zu groß: ihr Inhalt wird nicht gespeichert"
+  "changes.too_large": "Die Datei ist zu groß: ihr Inhalt wird nicht gespeichert",
+  "changes.conflict": "Die Datei wurde seit dem Öffnen auf dem Datenträger geändert",
+  "changes.agent_busy": "Der Agent arbeitet gerade in diesem Ordner — versuchen Sie es erneut, wenn er fertig ist",
+  "changes.no_previous": "Es gibt keine vorherige Version dieser Datei",
+  "changes.not_text": "Die Datei ist kein UTF-8-Text",
+  "changes.unsafe_path": "Der Pfad ist nicht sicher beschreibbar (symbolischer Link oder keine reguläre Datei)",
+  "changes.write_failed": "Die Datei konnte nicht geschrieben werden: {reason}",
+  "changes.edit_too_large": "Die Datei ist für diese Aktion zu groß",
+  "changes.previous_gone": "Die vorherige Version dieser Datei ist nicht mehr gespeichert",
+  "app_domain.invalid_domain": "Das ist kein gültiger Domainname",
+  "app_domain.rate_limited": "Zu viele Domainwechsel in 24 Stunden. Bitte später erneut versuchen",
+  "app_domain.route_not_found": "App-Route nicht gefunden",
+  "app_domain.caddy_unavailable": "Der Webserver (Caddy) ist nicht erreichbar. Die Änderung ist gespeichert und wird angewendet, sobald er wieder läuft"
 }

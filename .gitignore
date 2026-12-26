@@ -3,3 +3,6 @@ __pycache__/
 .venv/
 data/
 *.log
+
+# §25: свои сайты администратора для Caddy (compose-вариант) — не в git
+deploy/caddy/sites/

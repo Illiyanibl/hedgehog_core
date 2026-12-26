@@ -4,3 +4,7 @@ structlog>=24.1
 claude-agent-sdk==0.2.182
 aiohttp>=3.10
 cryptography>=42.0
+# §app_domain (§25): DNS через публичные резолверы (A/AAAA, «нет записи» ≠ «нет
+# ответа») и IDNA/UTS 46 для доменов (idna уже приходит с aiohttp — фиксируем явно).
+dnspython>=2.6
+idna>=3.6

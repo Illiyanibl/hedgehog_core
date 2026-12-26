@@ -58,6 +58,45 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def default_internal_host(dockerenv: str = "/.dockerenv",
+                          netdir: str = "/sys/class/net",
+                          resolve=None) -> str:
+    """Где по умолчанию слушает внутренний порт (ask для Caddy). 0.0.0.0 —
+    только в контейнере с собственной сетью: там это интерфейсы контейнера, а
+    порт на хост не публикуется. Вне Docker и в контейнере с `--network host`
+    (сетевое пространство хоста: 0.0.0.0 был бы виден снаружи) — 127.0.0.1.
+
+    Признаки своей сети: есть /.dockerenv, нет интерфейса docker0 (он виден
+    только из пространства хоста), имя контейнера резолвится в частный адрес."""
+    import ipaddress
+    import socket
+    if not os.path.exists(dockerenv):
+        return "127.0.0.1"
+    if os.path.exists(os.path.join(netdir, "docker0")):
+        return "127.0.0.1"
+    try:
+        ip = ipaddress.ip_address(
+            (resolve or socket.gethostbyname)(socket.gethostname()))
+    except (OSError, ValueError):
+        return "127.0.0.1"
+    nets = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
+    private = any(ip in ipaddress.ip_network(n) for n in nets
+                  if ipaddress.ip_network(n).version == ip.version)
+    return "0.0.0.0" if private else "127.0.0.1"
+
+
+def _caddy_admin_from_env() -> str | None:
+    """HEDGEHOG_CADDY_ADMIN: не задана → адрес по умолчанию; пустая строка,
+    off/none/false/0 → управление Caddy выключено."""
+    raw = os.environ.get("HEDGEHOG_CADDY_ADMIN")
+    if raw is None:
+        return "http://hedgehog-caddy:2019"
+    raw = raw.strip()
+    if raw.lower() in ("", "off", "none", "false", "0", "disabled"):
+        return None
+    return raw
+
+
 @dataclass
 class Config:
     host: str = field(default_factory=lambda: os.environ.get("HEDGEHOG_HOST", "127.0.0.1"))
@@ -141,7 +180,32 @@ class Config:
     # эти кадры ТОЛЬКО при наличии этого флага (иначе старый сервер → BAD_FRAME).
     capabilities: tuple[str, ...] = (
         "claude", "broker_shell", "picker", "netwait", "client_caps",
-        "i18n", "multi_cli", "changes")
+        "i18n", "multi_cli", "changes", "changes_edit")
+    # `app_domain` (§25) объявляется в hello не отсюда, а по факту: когда
+    # управление Caddy включено и его admin API ответил (wss/server.py).
+
+    # §app_domain (§25). Admin API Caddy (контейнер hedgehog-caddy в сети Ёжика).
+    # Пусто / off / none / 0 → Ёжик не обращается к Caddy вообще (None).
+    caddy_admin_url: str | None = field(default_factory=_caddy_admin_from_env)
+    # Внутренний слушатель (ask для on-demand TLS): порт НЕ публикуется наружу,
+    # достижим только из docker-сети. caddy_ask_url — как его видит Caddy.
+    # Адрес привязки — НЕ host публичных портов: 0.0.0.0 только в контейнере
+    # с собственной (bridge) сетью, иначе 127.0.0.1 (default_internal_host).
+    internal_host: str = field(default_factory=lambda: os.environ.get(
+        "HEDGEHOG_INTERNAL_HOST") or default_internal_host())
+    internal_port: int = field(default_factory=lambda: _env_int(
+        "HEDGEHOG_INTERNAL_PORT", 8768))
+    caddy_ask_url: str = field(default_factory=lambda: os.environ.get(
+        "HEDGEHOG_CADDY_ASK_URL") or "http://hedgehog:{}/caddy/ask".format(
+            _env_int("HEDGEHOG_INTERNAL_PORT", 8768)))
+    # Адрес docker-хоста, каким его видит Caddy (на нём порты приложений
+    # 8000–8099). Пусто → шлюз по умолчанию контейнера, затем SERVER_IP.
+    app_upstream_host: str | None = field(default_factory=lambda: os.environ.get(
+        "HEDGEHOG_APP_UPSTREAM") or None)
+    # Домен из установки (bootstrap): применяется как set_app_domain, если
+    # домен ещё не задан.
+    app_domain_env: str | None = field(default_factory=lambda: os.environ.get(
+        "HEDGEHOG_APP_DOMAIN") or None)
 
     # screen_snapshot aggregation window, seconds (broker overflow pattern)
     snapshot_interval: float = 0.08

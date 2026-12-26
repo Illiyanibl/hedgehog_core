@@ -262,10 +262,13 @@ class Hub:
                                 capable if self.conn_has_cap(cid, cap) else legacy)
                 for cid, (send, _) in targets))
 
-    async def broadcast_global(self, frame: dict, require_cap: str | None = None):
-        """Системная нотификация всем соединениям (chat_created и т.п.)."""
+    async def broadcast_global(self, frame: dict, require_cap: str | None = None,
+                               *, exclude: int | None = None):
+        """Системная нотификация всем соединениям (chat_created и т.п.).
+        exclude — кроме этого соединения (ему ответ ушёл отдельно, с related)."""
         targets = [(cid, send) for cid, (send, _) in list(self._conns.items())
-                   if require_cap is None or self.conn_has_cap(cid, require_cap)]
+                   if cid != exclude
+                   and (require_cap is None or self.conn_has_cap(cid, require_cap))]
         if targets:
             frame = self._redact_frame(frame)
             await asyncio.gather(*(self._safe_send(cid, send, frame)

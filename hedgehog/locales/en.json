@@ -68,5 +68,17 @@
   "changes.unavailable": "Changes are not tracked for this chat or turn",
   "changes.history_gone": "This turn's changes are no longer stored",
   "changes.not_found": "Change not found",
-  "changes.too_large": "The file is too large: its content is not stored"
+  "changes.too_large": "The file is too large: its content is not stored",
+  "changes.conflict": "The file has changed on disk since it was opened",
+  "changes.agent_busy": "The agent is working in this folder right now — try again when it finishes",
+  "changes.no_previous": "There is no previous version of this file",
+  "changes.not_text": "The file is not UTF-8 text",
+  "changes.unsafe_path": "The path is not safe to write (symbolic link or not a regular file)",
+  "changes.write_failed": "Could not write the file: {reason}",
+  "changes.edit_too_large": "The file is too large for this action",
+  "changes.previous_gone": "The previous version of this file is no longer stored",
+  "app_domain.invalid_domain": "This is not a valid domain name",
+  "app_domain.rate_limited": "Too many domain changes in 24 hours. Try again later",
+  "app_domain.route_not_found": "App route not found",
+  "app_domain.caddy_unavailable": "The web server (Caddy) is unavailable. The change is saved and will be applied once it is back"
 }

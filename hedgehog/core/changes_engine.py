@@ -25,16 +25,18 @@ asyncio.to_thread под замками.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat as statmod
 import subprocess
 import threading
 import time
 import zlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +53,7 @@ SOFT_BUDGET = 1.5                   # снимок «до»: дольше — х
 HARD_BUDGET = 3.0                   # снимок целиком: дольше — unavailable:budget
 RACY_NS = 2_000_000_000             # mtime ближе 2 с к прошлому снимку — перехешировать
 MAX_TURN_FILES = 500                # файлов на ход в списке (truncated)
+MAX_MANUAL_TURNS = 50               # ручных ходов (§24.14) на чат, сверх maxTurns
 DIFF_MAX_BYTES = 400 * 1024
 DIFF_MAX_LINES = 5000
 INLINE_MAX = 256 * 1024             # версия файла в кадре; больше — fileId
@@ -310,6 +313,9 @@ class _Opener:
         os.close(self.root_fd)
 
 
+_PLACEHOLDER_PREFIX = b"hedgehog-changes: file too large (size="
+
+
 def _placeholder(size: int, mtime_ns: int) -> bytes:
     return b"hedgehog-changes: file too large (size=%d, mtime_ns=%d)\n" % (
         size, mtime_ns)
@@ -326,6 +332,354 @@ class _Rehash(Exception):
 
 
 _KEEP = object()        # файл сменил тип/исчез между обходом и чтением
+
+# ---------- этап 2 (§24.14): версии файла, безопасные чтение и запись ----------
+
+@dataclass
+class Version:
+    """Версия файла в цепочке. sha=None — файла нет."""
+    sha: str | None
+    mode: int | None                # git-режим (None — неизвестен: старая запись)
+    large: bool                     # tooLarge: в хранилище заглушка, не содержимое
+    symlink: bool
+    turn_id: str | None             # ход, создавший версию (None — база/дрейф)
+    kind: str | None                # agent | manual
+    src_turn: str                   # ход, в чьих деревьях лежит блоб
+    side: str                       # before | after — сторона в src_turn
+
+    @property
+    def rev(self) -> str:
+        return self.sha or "absent"
+
+    @property
+    def is_link(self) -> bool:
+        return self.mode == MODE_LINK if self.mode else (
+            self.symlink and self.sha is not None)
+
+
+@dataclass
+class Chain:
+    versions: list[Version]
+    pos: int                        # индекс текущей версии (-1 — цепочка пуста)
+    gone: bool                      # история до начала цепочки утрачена
+
+
+def _match_entry(turn: dict, path: str) -> dict | None:
+    files = turn.get("files", [])
+    for e in files:
+        if e["path"] == path:
+            return e
+    for e in files:
+        if e.get("oldPath") == path:
+            return e
+    return None
+
+
+def blob_sha(data: bytes) -> str:
+    h = hashlib.sha1(b"blob %d\0" % len(data))
+    h.update(data)
+    return h.hexdigest()
+
+
+class UnsafePath(Exception):
+    """Симлинк/не каталог в пути, не обычный файл на месте цели, выход за cwd."""
+
+
+class WriteFailed(Exception):
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass
+class DiskFile:
+    """Состояние пути на диске. blob — то, что легло бы в снимок: содержимое,
+    текст цели симлинка или заглушка tooLarge; None — файла нет."""
+    exists: bool = False
+    symlink: bool = False
+    large: bool = False
+    unsafe: bool = False            # путь не дойти без симлинков / не файл
+    size: int = 0
+    gmode: int | None = None        # git-режим
+    blob: bytes | None = None
+
+    @property
+    def sha(self) -> str | None:
+        return blob_sha(self.blob) if self.blob is not None else None
+
+    @property
+    def rev(self) -> str:
+        return self.sha or "absent"
+
+    @property
+    def data(self) -> bytes | None:
+        """Содержимое обычного файла (не симлинк, не tooLarge)."""
+        return self.blob if self.exists and not self.large else None
+
+
+def _walk_dirs(root_fd: int, root_dev: int, rel_dir: str, *,
+               create: bool = False, created: list[str] | None = None) -> int:
+    """Дескриптор каталога rel_dir внутри корня: покомпонентно openat с
+    O_NOFOLLOW, без перехода на другую ФС. create — недостающие каталоги
+    создаются (0755, владелец — как у родителя, если мы root). Закрывает
+    вызывающий (если это не root_fd). FileNotFoundError / UnsafePath."""
+    cur = root_fd
+    done: list[str] = []
+    try:
+        for comp in rel_dir.split("/") if rel_dir else ():
+            if comp in ("", ".", ".."):
+                raise UnsafePath(rel_dir)
+            try:
+                nfd = os.open(comp, _DIR_FLAGS, dir_fd=cur)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                made = True
+                try:
+                    os.mkdir(comp, 0o755, dir_fd=cur)
+                except FileExistsError:          # гонка: кто-то создал раньше
+                    made = False
+                if made and created is not None:
+                    # до открытия: если каталог тут же подменят и open упадёт,
+                    # созданное всё равно будет убрано (rmdir — только пустое)
+                    created.append("/".join([*done, comp]))
+                try:
+                    nfd = os.open(comp, _DIR_FLAGS, dir_fd=cur)
+                except PermissionError:
+                    raise
+                except OSError:                  # на месте каталога — симлинк/файл
+                    raise UnsafePath(rel_dir) from None
+                if made and os.geteuid() == 0:
+                    pst = os.fstat(cur)
+                    os.fchown(nfd, pst.st_uid, pst.st_gid)
+            except OSError as e:                 # ELOOP/ENOTDIR: симлинк, не каталог
+                if isinstance(e, PermissionError):
+                    raise
+                raise UnsafePath(rel_dir) from None
+            done.append(comp)
+            if cur != root_fd:
+                os.close(cur)
+            cur = nfd
+            if os.fstat(cur).st_dev != root_dev:
+                raise UnsafePath(rel_dir)
+    except BaseException:
+        if cur != root_fd:
+            os.close(cur)
+        raise
+    return cur
+
+
+def read_disk(real_cwd: str, rel: str) -> DiskFile:
+    """Текущее состояние файла на диске — так же, как его видит снимок:
+    по дескрипторам каталогов, симлинки не разыменовываются."""
+    d, _, name = rel.rpartition("/")
+    try:
+        root_fd = _open_root(real_cwd)
+    except OSError:
+        raise Unavailable("missing") from None
+    dfd = root_fd
+    try:
+        try:
+            dfd = _walk_dirs(root_fd, os.fstat(root_fd).st_dev, d)
+        except FileNotFoundError:
+            return DiskFile()
+        except (UnsafePath, OSError):
+            return DiskFile(unsafe=True)
+        try:
+            st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            return DiskFile()
+        except OSError:
+            return DiskFile(unsafe=True)
+        if statmod.S_ISLNK(st.st_mode):
+            try:
+                target = os.fsencode(os.readlink(name, dir_fd=dfd))
+            except OSError:
+                return DiskFile(unsafe=True)
+            return DiskFile(True, True, False, False, len(target), MODE_LINK,
+                            target)
+        if not statmod.S_ISREG(st.st_mode):
+            return DiskFile(unsafe=True)
+        gm = _git_mode(st.st_mode)
+        if st.st_size > MAX_FILE:
+            return DiskFile(True, False, True, False, st.st_size, gm,
+                            _placeholder(st.st_size, st.st_mtime_ns))
+        try:
+            fd = os.open(name, _FILE_FLAGS, dir_fd=dfd)
+        except FileNotFoundError:
+            return DiskFile()
+        except OSError:
+            return DiskFile(unsafe=True)
+        try:
+            fst = os.fstat(fd)
+            if not statmod.S_ISREG(fst.st_mode):
+                return DiskFile(unsafe=True)
+            chunks, left = [], MAX_FILE + 1
+            while left > 0:
+                b = os.read(fd, min(left, 1 << 20))
+                if not b:
+                    break
+                chunks.append(b)
+                left -= len(b)
+            data = b"".join(chunks)
+        finally:
+            os.close(fd)
+        gm = _git_mode(fst.st_mode)
+        if len(data) > MAX_FILE:
+            return DiskFile(True, False, True, False, fst.st_size, gm,
+                            _placeholder(fst.st_size, fst.st_mtime_ns))
+        return DiskFile(True, False, False, False, len(data), gm, data)
+    finally:
+        if dfd != root_fd:
+            os.close(dfd)
+        os.close(root_fd)
+
+
+def write_disk(real_cwd: str, rel: str, data: bytes | None, *,
+               exec_bit: bool | None = None) -> os.stat_result | None:
+    """Записать файл (data=None — удалить) внутри real_cwd. Атомарно: временный
+    файл в том же каталоге + fsync + rename, всё через дескриптор каталога
+    (openat, O_NOFOLLOW). Права/владелец существующего файла сохраняются;
+    exec_bit (не None) выставляет бит исполнения как в снимке. Новый файл —
+    0644/0755, владелец — как у каталога (если мы root). Возвращает lstat
+    записанного файла (None — удалён). UnsafePath / WriteFailed(имя errno)."""
+    d, _, name = rel.rpartition("/")
+    if not name or name in (".", ".."):
+        raise UnsafePath(rel)
+    tmp = None
+    root_fd = dfd = -1
+    root_dev = 0
+    created: list[str] = []
+    ok = False
+    try:
+        try:
+            root_fd = _open_root(real_cwd)
+        except OSError:
+            raise UnsafePath(rel) from None
+        root_dev = os.fstat(root_fd).st_dev
+        try:
+            dfd = _walk_dirs(root_fd, root_dev, d, create=data is not None,
+                             created=created)
+        except FileNotFoundError:
+            ok = True
+            return None                          # удалять нечего
+        try:
+            st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            st = None
+        if st is not None and not statmod.S_ISREG(st.st_mode):
+            raise UnsafePath(rel)
+        if data is None:
+            if st is not None:
+                os.unlink(name, dir_fd=dfd)
+                os.fsync(dfd)
+            ok = True
+            return None
+        dst = os.fstat(dfd)
+        _sweep_tmp(dfd)
+        if st is not None:
+            # только права доступа: setuid/setgid/sticky на новый файл не переносим
+            mode, uid, gid = st.st_mode & 0o777, st.st_uid, st.st_gid
+            if exec_bit is True and not mode & 0o100:
+                mode |= (mode & 0o444) >> 2      # x там, где есть r
+            elif exec_bit is False:
+                mode &= ~0o111
+        else:
+            mode, uid, gid = (0o755 if exec_bit else 0o644), dst.st_uid, dst.st_gid
+        tmp = f".hedgehog-{os.getpid()}-{os.urandom(6).hex()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                     | getattr(os, "O_CLOEXEC", 0), 0o600, dir_fd=dfd)
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            if os.geteuid() == 0:
+                os.fchown(fd, uid, gid)
+            os.fchmod(fd, mode)                  # после chown: он сбрасывает suid
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        # каталог всё ещё на своём месте внутри cwd (его не подменили/не унесли)
+        try:
+            chk = _walk_dirs(root_fd, root_dev, d)
+        except FileNotFoundError:
+            raise UnsafePath(rel) from None
+        try:
+            cst = os.fstat(chk)
+        finally:
+            if chk != root_fd:
+                os.close(chk)
+        if (cst.st_dev, cst.st_ino) != (dst.st_dev, dst.st_ino):
+            raise UnsafePath(rel)
+        try:
+            st2 = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            st2 = None
+        if st2 is not None and not statmod.S_ISREG(st2.st_mode):
+            raise UnsafePath(rel)
+        os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        tmp = None
+        ok = True
+        os.fsync(dfd)
+        return os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    except OSError as e:
+        raise WriteFailed(errno.errorcode.get(e.errno or 0, type(e).__name__)
+                          ) from None
+    finally:
+        if tmp is not None and dfd >= 0:
+            try:
+                os.unlink(tmp, dir_fd=dfd)
+            except OSError:
+                pass
+        if dfd >= 0 and dfd != root_fd:
+            os.close(dfd)
+        if root_fd >= 0:
+            if not ok:
+                _rmdirs(root_fd, root_dev, created)
+            os.close(root_fd)
+
+
+# ровно имена наших временных файлов (.hedgehog-<pid>-<12 hex>.tmp) — чужие
+# файлы с похожим именем (.hedgehog-notes.tmp) не трогаем
+_TMP_RE = re.compile(r"^\.hedgehog-\d+-[0-9a-f]{12}\.tmp$")
+_TMP_STALE = 60.0
+
+
+def _sweep_tmp(dfd: int) -> None:
+    """Брошенные временные файлы прошлых записей (падение между созданием и
+    rename) в целевом каталоге: обычные файлы .hedgehog-*.tmp старше минуты."""
+    try:
+        with os.scandir(dfd) as it:
+            names = [e.name for e in it if _TMP_RE.match(e.name)]
+    except OSError:
+        return
+    now = time.time()
+    for n in names:
+        try:
+            st = os.stat(n, dir_fd=dfd, follow_symlinks=False)
+            if statmod.S_ISREG(st.st_mode) and now - st.st_mtime > _TMP_STALE:
+                os.unlink(n, dir_fd=dfd)
+        except OSError:
+            pass
+
+
+def _rmdirs(root_fd: int, root_dev: int, created: list[str]) -> None:
+    """Запись не удалась: убрать каталоги, созданные под неё (только пустые —
+    rmdir; путь к родителю — снова без симлинков)."""
+    for rel in reversed(created):
+        parent, _, name = rel.rpartition("/")
+        try:
+            pfd = _walk_dirs(root_fd, root_dev, parent)
+        except (OSError, UnsafePath):
+            continue
+        try:
+            os.rmdir(name, dir_fd=pfd)
+        except OSError:
+            pass
+        finally:
+            if pfd != root_fd:
+                os.close(pfd)
+
 
 # ---------- хранилище ----------
 
@@ -770,7 +1124,8 @@ class ChangeStore:
                  "binary": binary, "tooLarge": False,
                  "symlink": int(am, 8) == MODE_LINK or int(bm, 8) == MODE_LINK,
                  "_a": asha if asha != ZERO_SHA else None,
-                 "_b": bsha if bsha != ZERO_SHA else None}
+                 "_b": bsha if bsha != ZERO_SHA else None,
+                 "_am": int(am, 8) or None, "_bm": int(bm, 8) or None}
             if status == "renamed":
                 e["oldPath"] = old
             out.append(e)
@@ -794,7 +1149,8 @@ class ChangeStore:
         return out
 
     def record_turn(self, info: TurnInfo, pre: Snap | None, post: Snap | None,
-                    *, unavailable: str | None = None) -> dict:
+                    *, unavailable: str | None = None,
+                    extra: dict | None = None) -> dict:
         """Посчитать список хода и сохранить (если есть изменения или флаг
         unavailable). Квота — отдельно (enforce_quota, фоном). Повторная запись
         того же хода заменяет прежнюю. Возвращает публичную запись."""
@@ -827,6 +1183,8 @@ class ChangeStore:
                "flags": _uniq(flags), "driftCount": info.drift,
                "count": count, "adds": adds, "dels": dels, "files": files,
                "_pre": pre_tree, "_post": post_tree}
+        if extra:
+            rec.update(extra)
         stored = count > 0 or unavailable is not None
         if pre_tree is None or not stored:
             self.drop_refs([info.turn_id])
@@ -929,7 +1287,8 @@ class ChangeStore:
 
     def enforce_quota(self, max_turns: int, max_bytes: int,
                       keep: set[str] | None = None) -> bool:
-        """Оставить max_turns ходов; затем вытеснять старейшие, пока достижимое
+        """Оставить max_turns ходов агента (ручные ходы §24.14 в max_turns не
+        считаются, их потолок — MAX_MANUAL_TURNS); затем вытеснять старейшие, пока достижимое
         > max_bytes; ход, который один больше квоты, — noContent (содержимое
         удаляется, чат переходит в режим «без содержимого»). gc — один раз в
         конце и best effort (сбой gc не ломает историю). Pending-блобы (снимок
@@ -944,8 +1303,30 @@ class ChangeStore:
         except GitError:
             pass
         dropped: list[str] = []
-        while len(turns) > max(1, max_turns):
-            dropped.append(turns.pop(0)["turnId"])
+        gone: list[dict] = []
+
+        def manual(t: dict) -> bool:
+            return "manual" in t.get("flags", [])
+
+        def pop_head() -> dict:
+            gone.append(turns.pop(0))
+            dropped.append(gone[-1]["turnId"])
+            return gone[-1]
+
+        # maxTurns считает только ходы агента. Вытеснение — всегда с головы
+        # списка (из середины ничего не выдёргивается: цепочки версий и
+        # evicted.json остаются согласованными): ручные ходы в самом начале,
+        # затем старейший ход агента и все ручные ходы до следующего хода агента.
+        while sum(not manual(t) for t in turns) > max(1, max_turns):
+            while manual(turns[0]):
+                pop_head()
+            pop_head()
+            while turns and manual(turns[0]):
+                pop_head()
+        # жёсткий потолок ручных ходов на чат — тоже с головы, ходы любого вида
+        while (sum(manual(t) for t in turns) > MAX_MANUAL_TURNS
+               and len(turns) > 1):
+            pop_head()
         self.drop_refs(dropped)
         self.save_turns(turns)            # ссылки вытесненных уже удалены
         state = {"gc": False, "dirty": bool(dropped)}
@@ -971,6 +1352,7 @@ class ChangeStore:
                 size = self.reachable_size()
             while size > max_bytes and len(turns) > 1:
                 t = turns.pop(0)
+                gone.append(t)
                 dropped.append(t["turnId"])
                 self.drop_refs([t["turnId"]])
                 self.save_turns(turns)
@@ -981,6 +1363,7 @@ class ChangeStore:
             log.warning("changes.quota_measure_failed", turns=len(turns),
                         dropped=len(dropped))
             self.drop_exports(dropped)
+            self._note_evicted(gone, turns)
             if state["dirty"]:
                 do_gc()
             return bool(dropped)
@@ -1002,6 +1385,7 @@ class ChangeStore:
             self.save_manifest(m)
             self.save_turns(turns)
             state["dirty"] = True
+        self._note_evicted(gone, turns)
         self.drop_exports(dropped)
         if state["dirty"] or (not state["gc"]
                               and self.objects_size() > max_bytes):
@@ -1029,18 +1413,203 @@ class ChangeStore:
         out = self.git("diff-tree", "-p", "-M", "-r", "--no-ext-diff",
                        "--no-textconv", "--no-color", "-U3",
                        turn["_pre"], turn["_post"], "--", *paths)
-        truncated = False
-        if len(out) > DIFF_MAX_BYTES:
-            out = out[:DIFF_MAX_BYTES]
-            truncated = True
-        lines = out.split(b"\n")
-        if len(lines) > DIFF_MAX_LINES:
-            out = b"\n".join(lines[:DIFF_MAX_LINES])
-            truncated = True
-        return out.decode("utf-8", "replace"), truncated
+        return _cut_diff(out)
 
     def read_blob(self, sha: str) -> bytes:
         return self.git("cat-file", "blob", sha)
+
+    # ----- этап 2 (§24.14): цепочка версий файла, ручной ход -----
+
+    def file_chain(self, path: str, turns: list[dict] | None = None
+                   ) -> Chain | None:
+        """Цепочка версий пути и позиция в ней — проигрыванием хранимых ходов
+        (отдельного состояния нет: вытеснение ходов квотой само укорачивает
+        цепочку). None — путь не встречается ни в одном ходе."""
+        if turns is None:
+            turns = self.load_turns() if self.exists() else []
+        ch = Chain([], -1, False)
+        known = False
+        evicted = path in self.load_evicted()
+        for t in turns:
+            e = _match_entry(t, path)
+            if e is None:
+                continue
+            known = True
+            flags = t.get("flags", [])
+            if "noContent" in flags or not t.get("_post"):
+                ch = Chain([], -1, True)         # версий до этого хода нет
+                continue
+            tid = t["turnId"]
+            large = bool(e.get("tooLarge"))
+            sym = bool(e.get("symlink"))
+            manual = "manual" in flags
+            before = Version(e.get("_a"), e.get("_am"), large, sym, None, None,
+                             tid, "before")
+            if e["path"] == path:
+                after = Version(e.get("_b"), e.get("_bm"), large, sym, tid,
+                                "manual" if manual else "agent", tid, "after")
+            else:                                # файл переименован ИЗ path
+                after = Version(None, None, False, False, tid,
+                                "manual" if manual else "agent", tid, "after")
+            v, pos = ch.versions, ch.pos
+            if manual and t.get("_op") == "restore":
+                if (pos > 0 and v[pos].sha == before.sha
+                        and v[pos - 1].sha == after.sha):
+                    ch.pos = pos - 1             # обычный откат
+                elif pos >= 0 and v[pos].sha == after.sha:
+                    pass                         # откат дрейфа: позиция на месте
+                else:                            # история под откатом вытеснена
+                    after.turn_id = after.kind = None
+                    ch = Chain([after], 0, True)
+                continue
+            v = v[:pos + 1]                      # «вперёд» отбрасывается
+            if not v or v[-1].sha != before.sha:
+                v.append(before)                 # база / правка вне ходов
+            elif before.mode and v[-1].mode != before.mode:
+                # права сменили вне ходов (chmod): «до» хода знает точнее
+                v[-1] = replace(v[-1], mode=before.mode)
+            if v[-1].sha == after.sha:
+                # содержимое то же (чистое переименование, только права):
+                # новой версии нет — иначе «Было» совпало бы со «Стало»
+                if after.mode:
+                    v[-1] = replace(v[-1], mode=after.mode)
+            else:
+                v.append(after)
+            ch = Chain(v, len(v) - 1, False)
+        if evicted:
+            ch.gone = True                       # начало истории вытеснено квотой
+        return ch if known else None
+
+    # пути, чьи ходы вытеснила квота (откат «дальше» → HISTORY_GONE)
+    def load_evicted(self) -> set[str]:
+        e = _read_json(self.root / "evicted.json", [])
+        return set(e) if isinstance(e, list) else set()
+
+    def _note_evicted(self, dropped: list[dict], turns: list[dict]) -> None:
+        """Запомнить пути вытесненных ходов; пути, которых больше нет ни в
+        одном хранимом ходе, забываются (на них и так NOT_FOUND)."""
+        def paths(ts):
+            return {x for t in ts for e in t.get("files", [])
+                    for x in (e.get("path"), e.get("oldPath")) if x}
+        old = self.load_evicted()
+        if not dropped and not old:
+            return
+        new = (old | paths(dropped)) & paths(turns)
+        if new != old:
+            _atomic_json(self.root / "evicted.json", sorted(new))
+
+    def ensure_index(self) -> bool:
+        """Индекс пропал (сбой записи ручного хода, порча) — пересобрать из
+        манифеста (индекс обязан совпадать с ним: от него считается разница
+        следующего снимка). False — хранилище без содержимого/не вышло."""
+        m = self.load_manifest()
+        if m.get("statOnly") or "snapNs" not in m:
+            return False
+        if self.index.exists():
+            return True
+        return self.rebuild_index(m)
+
+    def rebuild_index(self, m: dict | None = None) -> bool:
+        m = self.load_manifest() if m is None else m
+        self.index.unlink(missing_ok=True)
+        lines = [b"%o %s\t%s\0" % (v[3], v[4].encode(), p.encode())
+                 for p, v in (m.get("files") or {}).items() if v[4]]
+        try:
+            if lines:
+                self.git("update-index", "-z", "--add", "--index-info",
+                         input=b"".join(lines))
+            else:
+                self.git("read-tree", "--empty")
+            return True
+        except GitError:
+            self.index.unlink(missing_ok=True)
+            return False
+
+    def settle_large(self, v: Version) -> None:
+        """tooLarge в записи хода — признак файла, а не стороны: уточнить по
+        блобу (заглушка или настоящее содержимое)."""
+        if v.large and v.sha:
+            try:
+                v.large = self.read_blob(v.sha).startswith(_PLACEHOLDER_PREFIX)
+            except GitError:
+                pass
+
+    def blob_diff(self, a: str | None, b: str | None, path: str
+                  ) -> tuple[str, bool]:
+        """unified diff двух блобов (None — файла нет) с заголовком по path."""
+        if a == b:
+            return "", False
+        empty = self._write_blob(b"")
+        out = self.git("diff", "--no-ext-diff", "--no-textconv", "--no-color",
+                       "-U3", a or empty, b or empty)
+        i = out.find(b"\n@@")
+        if not out.startswith(b"@@") and i < 0:
+            return "", False                     # бинарные / без отличий
+        body = out if out.startswith(b"@@") else out[i + 1:]
+        pa = f"a/{path}" if a else "/dev/null"
+        pb = f"b/{path}" if b else "/dev/null"
+        head = f"diff --git a/{path} b/{path}\n--- {pa}\n+++ {pb}\n"
+        return _cut_diff(head.encode() + body)
+
+    def record_manual(self, path: str, turn_id: str, op: str,
+                      before: tuple[str | None, int | None],
+                      after: tuple[str | None, int | None],
+                      st_after: os.stat_result | None, *,
+                      before_large: bool = False) -> dict:
+        """Ручной ход (откат/сохранение): деревья «до»/«после» = текущее
+        дерево снимка с подменой ОДНОГО пути (before — что было на диске перед
+        записью, after — что записано). Индекс, CURRENT_REF и манифест
+        обновляются, чтобы следующий ход агента не увидел дрейфа. GitError —
+        хранилище не в режиме содержимого/сбой git."""
+        self._known = None
+        m = self.load_manifest()
+        if m.get("statOnly") or not self.index.exists():
+            raise GitError("no content store")
+        pb = path.encode()
+
+        def put(side: tuple[str | None, int | None]) -> str:
+            sha, mode = side
+            if sha is None:
+                line = b"0 %s\t%s\0" % (ZERO_SHA.encode(), pb)
+            else:
+                line = b"%o %s\t%s\0" % (mode or MODE_FILE, sha.encode(), pb)
+            self.git("update-index", "-z", "--index-info", input=line)
+            return self.git("write-tree").decode().strip()
+
+        pre = put(before)
+        post = put(after)
+        self.git("update-ref", "--stdin", input=(
+            f"update {CURRENT_REF} {post}\n"
+            f"update refs/turns/{turn_id}/pre {pre}\n"
+            f"update refs/turns/{turn_id}/post {post}\n").encode())
+        files = m.get("files") or {}
+        key = _stat_key(st_after) if st_after is not None else None
+        if after[0] is None or key is None:
+            files.pop(path, None)
+        else:
+            files[path] = [key[0], key[1], key[2], key[3], after[0], 0, key[4]]
+        m["files"] = files
+        if isinstance(m.get("pending"), dict):
+            m["pending"].pop(path, None)
+        self.save_manifest(m)
+        now = time.time()
+        large = frozenset({path}) if before_large else frozenset()
+        info = TurnInfo(turn_id, None, now, now, ["manual"], drift=0)
+        return self.record_turn(
+            info, Snap(pre, {}, large, 0, 0, 0, 0),
+            Snap(post, {}, frozenset(), 0, 0, 0, 0), extra={"_op": op})
+
+
+def _cut_diff(out: bytes) -> tuple[str, bool]:
+    truncated = False
+    if len(out) > DIFF_MAX_BYTES:
+        out = out[:DIFF_MAX_BYTES]
+        truncated = True
+    lines = out.split(b"\n")
+    if len(lines) > DIFF_MAX_LINES:
+        out = b"\n".join(lines[:DIFF_MAX_LINES])
+        truncated = True
+    return out.decode("utf-8", "replace"), truncated
 
 
 def _drift(old_files: dict, stat_map: dict, new_files: dict | None) -> int:

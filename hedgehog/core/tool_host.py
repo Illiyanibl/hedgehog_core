@@ -44,6 +44,14 @@ class HedgehogToolHost:
     _turn_interrupted: bool = False
     _turn_after_id: str | None = None
 
+    # §app_domain (§25): сервис маршрутов приложений (wss/services/app_domain.py)
+    # для тулов app_publish/app_unpublish/app_list; None — тулы недоступны.
+    _apps: Any = None
+
+    def attach_apps(self, apps) -> None:
+        """§app_domain: подключить сервис маршрутов приложений."""
+        self._apps = apps
+
     def attach_changes(self, recorder) -> None:
         """§changes: подключить регистратор (begin_turn/finish_turn)."""
         self._changes = recorder
@@ -64,14 +72,40 @@ class HedgehogToolHost:
         self._turn_after_id = None
         rec = self._changes
         turn = None
-        if rec is not None:
+        # §24.14: ход «входит» в папку — ручная запись файла (откат/правка из
+        # клиента) в этот момент заставит подождать; пока ход идёт — она
+        # получит AGENT_BUSY. Регистраторы без enter_turn — как раньше.
+        gate = None
+        enter = getattr(rec, "enter_turn", None)
+        if enter is not None:
             try:
-                turn = await rec.begin_turn(self.meta.chatId, self.meta.cwd)
+                gate = await enter(self.meta.chatId, self.meta.cwd)
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001
-                log.warning("changes.begin_failed", chat=self.meta.chatId,
+                log.warning("changes.enter_failed", chat=self.meta.chatId,
                             err=type(e).__name__)
+        try:
+            if rec is not None:
+                try:
+                    turn = await rec.begin_turn(self.meta.chatId, self.meta.cwd)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    log.warning("changes.begin_failed", chat=self.meta.chatId,
+                                err=type(e).__name__)
+            async with self._turn_body(rec, turn):
+                yield
+        finally:
+            if gate is not None:
+                try:
+                    rec.exit_turn(gate)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("changes.exit_failed", chat=self.meta.chatId,
+                                err=type(e).__name__)
+
+    @contextlib.asynccontextmanager
+    async def _turn_body(self, rec, turn):
         aborted = False
         try:
             yield

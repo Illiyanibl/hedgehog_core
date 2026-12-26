@@ -10,12 +10,23 @@
 # Порты хоста переопределяются env (для теста / занятых портов):
 #   HEDGEHOG_WS_PORT (8765) HEDGEHOG_FILE_PORT (8767)
 #   CADDY_HTTP_PORT (80) CADDY_HTTPS_PORT (443)
+# Необязательно: HEDGEHOG_APP_DOMAIN — домен для веб-приложений (§25). Ёжик
+#   применит его при старте как обычный set_app_domain, если домен ещё не задан.
+#   HEDGEHOG_CADDY_ADMIN=off — не давать Ёжику управлять Caddy (по умолчанию
+#   http://hedgehog-caddy:2019; при повторной установке значение сохраняется).
+#   Второму Ёжику на том же сервере (общий Caddy) ставьте off.
+#   HEDGEHOG_CADDY_DIR (/etc/hedgehog/caddy) — рабочий Caddyfile и sites/*.caddy.
 set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "нужен root (sudo)"; exit 1; }
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 [ -f "$SCRIPT_DIR/caddy/Caddyfile" ] || { echo "не найден caddy/Caddyfile рядом со скриптом"; exit 1; }
+[ -f "$SCRIPT_DIR/lib/caddy.sh" ] || { echo "не найден lib/caddy.sh рядом со скриптом"; exit 1; }
+# shellcheck source=lib/caddy.sh
+. "$SCRIPT_DIR/lib/caddy.sh"
+# §25: рабочий Caddyfile и свои сайты администратора — вне репозитория.
+CADDY_DIR="${HEDGEHOG_CADDY_DIR:-/etc/hedgehog/caddy}"
 
 WS_PORT="${HEDGEHOG_WS_PORT:-8765}"
 FILE_PORT="${HEDGEHOG_FILE_PORT:-8767}"
@@ -170,6 +181,14 @@ PUBLIC_IP="${SERVER_IP:-$(curl -fsS https://api.ipify.org 2>/dev/null || true)}"
 # выходит с кодом 1 → под `set -euo pipefail` присваивание убило бы скрипт здесь.
 OLD_TOKEN="$(docker inspect hedgehog --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n 's/^HEDGEHOG_TOKEN=//p' | head -1)" || OLD_TOKEN=""
 TOKEN="${HEDGEHOG_TOKEN:-${OLD_TOKEN:-$(openssl rand -hex 32)}}"
+# §25: домен приложений. Повторный bootstrap без переменной сохраняет прежнее
+# значение (как токен); сам домен живёт в томе данных (data/app_domain.json).
+# HEDGEHOG_CADDY_ADMIN=off — Ёжик не обращается к Caddy вообще (домен приложений
+# выключен): для серверов, где Caddy обслуживает что-то своё и трогать его нельзя.
+OLD_APP_DOMAIN="$(docker inspect hedgehog --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n 's/^HEDGEHOG_APP_DOMAIN=//p' | head -1)" || OLD_APP_DOMAIN=""
+APP_DOMAIN="${HEDGEHOG_APP_DOMAIN:-$OLD_APP_DOMAIN}"
+OLD_CADDY_ADMIN="$(docker inspect hedgehog --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n 's/^HEDGEHOG_CADDY_ADMIN=//p' | head -1)" || OLD_CADDY_ADMIN=""
+CADDY_ADMIN="${HEDGEHOG_CADDY_ADMIN-${OLD_CADDY_ADMIN:-http://hedgehog-caddy:2019}}"
 if [ -n "${HEDGEHOG_TOKEN:-}" ]; then   log "токен: из HEDGEHOG_TOKEN";
 elif [ -n "$OLD_TOKEN" ]; then          log "токен: переиспользован из текущего контейнера";
 else                                    log "токен: сгенерирован новый"; fi
@@ -205,9 +224,48 @@ docker run -d --name hedgehog-socket-proxy --restart unless-stopped \
   -e POST=1 -e BUILD=1 -e EXEC=1 \
   tecnativa/docker-socket-proxy:0.3.0 >/dev/null
 
+# Caddy: ingress :80/:443 (простаивает без домена). Запускается РАНЬШЕ Ёжика:
+# Ёжик объявляет клиенту возможность app_domain (§25), только если admin API
+# Caddy ему ответил. Ёжик НЕ заменяет конфиг Caddy: он добавляет и правит только
+# свои объекты (`@id` hh_<экземпляр>_…), сайты из Caddyfile остаются как есть.
+# Без --resume намеренно: источник чужих сайтов — Caddyfile, правки в нём
+# должны действовать после перезапуска Caddy; свои объекты Ёжик вернёт сам
+# за ≤ 30 с.
+# Caddyfile: рабочая копия в $CADDY_DIR. Правленный руками не затираем — новая
+# версия ложится рядом как Caddyfile.new. Прежние установки монтировали файл
+# прямо из репозитория: если его там правили (отличается от версии в git),
+# он и становится рабочим.
+CADDY_SHIPPED="$SCRIPT_DIR/caddy/Caddyfile"; CADDY_LEGACY=""
+CADDY_PRISTINE="$(mktemp)"
+if git -C "$SCRIPT_DIR" show "HEAD:./caddy/Caddyfile" > "$CADDY_PRISTINE" 2>/dev/null \
+   && [ -s "$CADDY_PRISTINE" ] && ! cmp -s "$CADDY_PRISTINE" "$CADDY_SHIPPED"; then
+  CADDY_LEGACY="$CADDY_SHIPPED"; CADDY_SHIPPED="$CADDY_PRISTINE"
+fi
+CADDY_RESULT="$(hh_install_caddyfile "$CADDY_SHIPPED" "$CADDY_DIR" "$CADDY_LEGACY")"
+rm -f "$CADDY_PRISTINE"
+case "$CADDY_RESULT" in
+  kept|kept-legacy)
+    log "ВНИМАНИЕ: $CADDY_DIR/Caddyfile правили руками — оставлен как есть; новая версия: $CADDY_DIR/Caddyfile.new (свои сайты переносите в $CADDY_DIR/sites/*.caddy)" ;;
+  *) log "Caddyfile: $CADDY_RESULT ($CADDY_DIR; свои сайты — $CADDY_DIR/sites/*.caddy)" ;;
+esac
+docker run -d --name hedgehog-caddy --restart unless-stopped \
+  --network "$NET" \
+  -p "${CADDY_HTTP}:80" -p "${CADDY_HTTPS}:443" \
+  -v "$CADDY_DIR/Caddyfile":/etc/caddy/Caddyfile:ro \
+  -v "$CADDY_DIR/sites":/etc/caddy/sites:ro \
+  -v hedgehog-caddy-data:/data -v hedgehog-caddy-config:/config \
+  caddy:2.8 >/dev/null
+
+# §25: адрес docker-хоста в сети Ёжика — на него Caddy проксирует приложения
+# (порты 8000–8099 хоста). Пусто → Ёжик возьмёт свой шлюз по умолчанию.
+APP_UPSTREAM="$(docker network inspect "$NET" --format '{{range .IPAM.Config}}{{.Gateway}}{{end}}' 2>/dev/null || true)"
 # Ёжик: WS/файлы наружу, docker — через прокси, тома данных и приложений.
+# Внутренний порт 8768 (ask для Caddy, §25) НЕ публикуется: он доступен только
+# контейнерам сети $NET.
 docker run -d --name hedgehog --restart unless-stopped \
   --network "$NET" \
+  -e HEDGEHOG_APP_DOMAIN="$APP_DOMAIN" -e HEDGEHOG_APP_UPSTREAM="$APP_UPSTREAM" \
+  -e HEDGEHOG_CADDY_ADMIN="$CADDY_ADMIN" \
   -e DOCKER_HOST=tcp://hedgehog-socket-proxy:2375 \
   -e HEDGEHOG_HOST=0.0.0.0 -e HEDGEHOG_DEFAULT_CWD=/apps \
   -e HEDGEHOG_TOKEN="$TOKEN" -e HEDGEHOG_TLS=1 \
@@ -217,13 +275,6 @@ docker run -d --name hedgehog --restart unless-stopped \
   -v hedgehog-data:/data -v hedgehog-apps:/apps \
   "$IMAGE" >/dev/null
 
-# Caddy: ingress :80/:443 (on-demand TLS, простаивает без домена).
-docker run -d --name hedgehog-caddy --restart unless-stopped \
-  --network "$NET" \
-  -p "${CADDY_HTTP}:80" -p "${CADDY_HTTPS}:443" \
-  -v "$SCRIPT_DIR/caddy/Caddyfile":/etc/caddy/Caddyfile:ro \
-  -v hedgehog-caddy-data:/data -v hedgehog-caddy-config:/config \
-  caddy:2.8 >/dev/null
 mark containers ok
 
 # 7.5) fail2ban -------------------------------------------------------------

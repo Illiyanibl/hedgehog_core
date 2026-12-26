@@ -93,9 +93,17 @@ class UpdateHost(Protocol):
     async def _reply_or_broadcast(self, conn_id: int, frame: dict) -> None: ...
 
 
+class AppDomainHost(Protocol):
+    """Что AppDomainService берёт у сервера (в момент вызова)."""
+
+    config: Config
+    hub: Hub
+
+
 class ChangesHost(Protocol):
     """Что ChangesService берёт у сервера (в момент вызова)."""
 
     config: Config
     hub: Hub
     store: ChatStore
+    sessions: dict                    # §24.14: занят ли агент (AGENT_BUSY)

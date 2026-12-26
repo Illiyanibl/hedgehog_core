@@ -68,5 +68,17 @@
   "changes.unavailable": "Perubahan tidak dilacak untuk obrolan atau giliran ini",
   "changes.history_gone": "Perubahan giliran ini sudah tidak disimpan",
   "changes.not_found": "Perubahan tidak ditemukan",
-  "changes.too_large": "Berkas terlalu besar: isinya tidak disimpan"
+  "changes.too_large": "Berkas terlalu besar: isinya tidak disimpan",
+  "changes.conflict": "Berkas di disk telah berubah sejak dibuka",
+  "changes.agent_busy": "Agen sedang bekerja di folder ini — coba lagi setelah selesai",
+  "changes.no_previous": "Tidak ada versi sebelumnya dari berkas ini",
+  "changes.not_text": "Berkas ini bukan teks UTF-8",
+  "changes.unsafe_path": "Jalur ini tidak aman untuk ditulisi (tautan simbolik atau bukan berkas biasa)",
+  "changes.write_failed": "Tidak dapat menulis berkas: {reason}",
+  "changes.edit_too_large": "Berkas terlalu besar untuk tindakan ini",
+  "changes.previous_gone": "Versi sebelumnya dari berkas ini sudah tidak tersimpan",
+  "app_domain.invalid_domain": "Ini bukan nama domain yang valid",
+  "app_domain.rate_limited": "Terlalu banyak pergantian domain dalam 24 jam. Coba lagi nanti",
+  "app_domain.route_not_found": "Rute aplikasi tidak ditemukan",
+  "app_domain.caddy_unavailable": "Server web (Caddy) tidak tersedia. Perubahan disimpan dan akan diterapkan setelah server kembali aktif"
 }

@@ -68,5 +68,17 @@
   "changes.unavailable": "このチャットまたはターンの変更は追跡されていません",
   "changes.history_gone": "このターンの変更はもう保存されていません",
   "changes.not_found": "変更が見つかりません",
-  "changes.too_large": "ファイルが大きすぎます：内容は保存されていません"
+  "changes.too_large": "ファイルが大きすぎます：内容は保存されていません",
+  "changes.conflict": "ファイルは開いた後にディスク上で変更されました",
+  "changes.agent_busy": "エージェントが現在このフォルダーで作業中です。完了後にもう一度お試しください",
+  "changes.no_previous": "このファイルには前のバージョンがありません",
+  "changes.not_text": "このファイルは UTF-8 テキストではありません",
+  "changes.unsafe_path": "このパスへの書き込みは安全ではありません（シンボリックリンク、または通常のファイルではありません）",
+  "changes.write_failed": "ファイルを書き込めませんでした: {reason}",
+  "changes.edit_too_large": "この操作にはファイルが大きすぎます",
+  "changes.previous_gone": "このファイルの前のバージョンは既に保存されていません",
+  "app_domain.invalid_domain": "有効なドメイン名ではありません",
+  "app_domain.rate_limited": "24時間以内のドメイン変更回数が多すぎます。後でもう一度お試しください",
+  "app_domain.route_not_found": "アプリのルートが見つかりません",
+  "app_domain.caddy_unavailable": "ウェブサーバー（Caddy）を利用できません。変更は保存済みで、復旧後に適用されます"
 }

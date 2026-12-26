@@ -68,5 +68,17 @@
   "changes.unavailable": "此聊天或回合的变更未被跟踪",
   "changes.history_gone": "此回合的变更已不再保存",
   "changes.not_found": "未找到变更",
-  "changes.too_large": "文件过大：未保存其内容"
+  "changes.too_large": "文件过大：未保存其内容",
+  "changes.conflict": "文件自打开后已在磁盘上发生变化",
+  "changes.agent_busy": "智能体正在此文件夹中工作，请在其完成后重试",
+  "changes.no_previous": "此文件没有上一个版本",
+  "changes.not_text": "该文件不是 UTF-8 文本",
+  "changes.unsafe_path": "写入此路径不安全（符号链接或不是普通文件）",
+  "changes.write_failed": "无法写入文件：{reason}",
+  "changes.edit_too_large": "文件过大，无法执行此操作",
+  "changes.previous_gone": "此文件的上一个版本已不再保存",
+  "app_domain.invalid_domain": "这不是有效的域名",
+  "app_domain.rate_limited": "24 小时内更换域名次数过多，请稍后再试",
+  "app_domain.route_not_found": "未找到应用路由",
+  "app_domain.caddy_unavailable": "Web 服务器（Caddy）不可用。更改已保存，将在其恢复后生效"
 }

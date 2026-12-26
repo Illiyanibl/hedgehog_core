@@ -26,7 +26,9 @@ EDIT_TOOL_NAMES = frozenset({"write", "edit", "multiedit", "notebookedit",
 HEDGEHOG_SAFE_TOOLS = (
     "attach_file", "formula_mode", "notify", "kv_get", "ui_current",
     "ui_drawing", "schedule_list", "artifact_list", "artifact_get",
-    "handler_list")
+    "handler_list",
+    # §app_domain (§25.5): публикацией приложений управляет агент — без спроса.
+    "app_publish", "app_unpublish", "app_list")
 AUTO_ALLOW = frozenset(f"mcp__hedgehog__{t}" for t in HEDGEHOG_SAFE_TOOLS)
 
 
