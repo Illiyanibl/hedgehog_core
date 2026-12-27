@@ -170,7 +170,11 @@ class ModelsRefresher:
                 # §models L1: клиенты на PENDING узнают о готовности.
                 # Типы, скрытые от старых клиентов (§18.3), — только multi_cli.
                 await self._broadcast_models_list(data, cli_type)
-                if self.host.cli_auth.clear_token_rejected(cli_type):   # MED-1: токен снова работает
+                # MED-1: токен снова работает. §auth-status: у Claude проба
+                # `/model` входа НЕ доказывает (отвечает и без него) — его
+                # пометку снимает только удачный ход/вход/смена способа.
+                if (cli_type != models.DEFAULT_CLI_TYPE
+                        and self.host.cli_auth.clear_token_rejected(cli_type)):
                     await self.host._broadcast_cli_status(cli_type)
             else:
                 # Не затираем последний хороший кэш (auth/нет CLI/ошибка).
@@ -210,6 +214,7 @@ class ModelsRefresher:
         data = self.models_data(p.cliType)
         if data.get("auth_state") == "PENDING":
             self._models_refresh_now.set()
+        data = self._claude_auth_override(data, p.cliType)   # §auth-status
         if not self.hub.conn_has_cap(conn_id, cli_registry.MULTI_CLI_CAP):
             data = effort_mod.strip(data)     # §23: legacy — прежняя форма
         await self.hub.send_global(
@@ -249,11 +254,24 @@ class ModelsRefresher:
                     "cli_present": None, "updated_at": 0}
         return models.normalize(self.config, data, cli_type)
 
+    def _claude_auth_override(self, data: dict, cli_type: str) -> dict:
+        """§auth-status: у Claude без входа (нет источников либо CLI отверг вход
+        на ходе) кадр models_list отдаёт AUTH_REQUIRED — как cli_status; кэш
+        хранит OK пробы `/model`, которая отвечает и без входа. Старый клиент
+        (без multi_cli) узнаёт о статусе только отсюда. Список моделей не
+        трогаем. Только для кадров клиенту: models_data (проверка set_model)
+        остаётся прежним."""
+        if (data.get("auth_state") in ("OK", "PENDING")
+                and self.host.cli_auth.claude_auth_required(cli_type)):
+            return {**data, "auth_state": "AUTH_REQUIRED"}
+        return data
+
     async def _broadcast_models_list(self, data: dict, cli_type: str) -> None:
         """§23: рассылка models_list — multi_cli получают форму §23, остальные —
         прежнюю (без efforts/defaultEfforts/effortsDefault). Типы, скрытые от
         старых клиентов (§18.3), — только multi_cli."""
-        data = models.normalize(self.config, data, cli_type)
+        data = self._claude_auth_override(
+            models.normalize(self.config, data, cli_type), cli_type)
         spec = cli_registry.spec_for(cli_type)
         if spec is not None and not spec.legacy_visible:
             await self.hub.broadcast_global(

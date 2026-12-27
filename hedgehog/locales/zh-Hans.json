@@ -80,5 +80,8 @@
   "app_domain.invalid_domain": "这不是有效的域名",
   "app_domain.rate_limited": "24 小时内更换域名次数过多，请稍后再试",
   "app_domain.route_not_found": "未找到应用路由",
-  "app_domain.caddy_unavailable": "Web 服务器（Caddy）不可用。更改已保存，将在其恢复后生效"
+  "app_domain.caddy_unavailable": "Web 服务器（Caddy）不可用。更改已保存，将在其恢复后生效",
+  "app_domain.unavailable": "此服务器上的域名和 Web 服务器 (Caddy) 由另一个 Hedgehog 管理。此处已停用应用域名",
+  "app_domain.unavailable_orphan": "Web 服务器 (Caddy) 中仍留有另一个无响应安装的记录。在服务器管理员将其删除之前，应用域名处于停用状态。如果该安装仍在运行，只是无法从此网络访问，管理员应在此处设置 HEDGEHOG_CADDY_ADMIN=off，且不要删除其记录",
+  "app_domain.unavailable_ask": "Web 服务器 (Caddy) 未连接到此服务器：其证书检查地址并不指向这里。无法在此处设置应用域名"
 }

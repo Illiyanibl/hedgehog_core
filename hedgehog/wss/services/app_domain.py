@@ -10,6 +10,11 @@
 Всё сетевое — поля сервиса (dns, http_probe_many, caddy, ask_probe, tls_probe,
 tcp_probe, clock): тесты подменяют их, реальные реализации — core/app_ingress.py.
 
+Пассивный режим (§25.9 п. 15): если Caddy уже управляет другой Ёжик, экземпляр
+сам выключает у себя домен приложений — метка `data/app_domain.passive`, ни
+одного обращения к Caddy, возможность `app_domain` не объявляется. Сам из него
+не выходит: только HEDGEHOG_CADDY_TAKEOVER=1 или удаление метки (и перезапуск).
+
 Хост (сервер, см. services/base.AppDomainHost) передаётся в конструктор;
 config/hub — property-прокси на хост. wss.server не импортируем.
 """
@@ -63,6 +68,8 @@ class AppDomainService:
     RECHECK_NO_CADDY = 60.0          # Caddy недоступен — проверка не завершена
     RECONCILE_INTERVAL = 30.0        # сверка своих объектов в Caddy (чтение)
     ASK_CHECK_TTL = 300.0            # как долго верим самопроверке адреса ask
+    ASK_RETRY = 45.0                 # а неудачную повторяем раньше
+    CONFIRM_GAP = 20.0               # между двумя подтверждениями «Caddy чужой»
     HEALTH_INTERVAL = 120.0          # upstreamOk / certStatus
     HEALTH_PENDING_INTERVAL = 30.0   # пока какой-то сертификат ещё выпускается
     CERT_GRACE = 180.0               # сколько сбой сертификата ещё «pending»
@@ -76,6 +83,8 @@ class AppDomainService:
         # id экземпляра — в отдельном файле: потеря/порча файла состояния не
         # должна менять `@id` своих объектов в Caddy (иначе они осиротеют).
         self._id_path = self.config.data_dir / "app_domain.instance"
+        # метка пассивного режима — отдельный файл: его удаление = выход
+        self._passive_path = self.config.data_dir / "app_domain.passive"
         self._state = self._load()
         self._lock = asyncio.Lock()            # изменения реестра
         self._caddy_lock = asyncio.Lock()      # сверка с Caddy — по одной
@@ -89,6 +98,17 @@ class AppDomainService:
         self._caddy_reason: str | None = None  # почему не ok
         self._admin_seen = False               # admin API хоть раз ответил
         self._ask_checked = 0.0                # когда адрес ask подтверждён
+        self._ask_probed: float | None = None  # когда спрашивали «кто там»
+        self._ask_last: str | None = None      # и что ответили
+        self._ask_self = False                 # адрес ask хоть раз привёл к нам
+        # «Caddy чужой» ещё не подтверждён дважды: (причина, id, когда увидели)
+        self._suspect: tuple[str, str, float] | None = None
+        # домен приложений придержан без метки на диске: сироты другого
+        # экземпляра либо ждём второго подтверждения — {reason, ownerId}
+        self._block: dict | None = None
+        self._alive_probe: tuple[str, float] | None = None   # (id, когда) — «не отвечает»
+        self._superseded: str | None = None    # чей адрес ask отвечает НАШИМ id
+        self._ask_not_self: object = False     # о каком чужом ответе уже писали
         self._listen_failed = False
         self._last_reconcile = 0.0
         self._last_health = 0.0
@@ -100,10 +120,12 @@ class AppDomainService:
         self.http_probe_many = app_ingress.http_probe_many
         self.caddy = (app_ingress.CaddyAdmin(self.config.caddy_admin_url)
                       if self.config.caddy_admin_url else None)
+        self._passive: dict | None = self._load_passive()
         self.ask_probe = app_ingress.ask_instance_probe
         self.tls_probe = app_ingress.tls_probe
         self.tcp_probe = app_ingress.tcp_probe
         self.clock = time.time
+        self.mono = time.monotonic             # интервалы (CONFIRM_GAP)
         self.upstream_host = (self.config.app_upstream_host
                               or app_ingress.default_gateway()
                               or self.config.server_ip or "127.0.0.1")
@@ -124,7 +146,7 @@ class AppDomainService:
         return {"instanceId": None, "managed": False,
                 "domain": None, "display": None, "lastDomain": None,
                 "check": None, "checkId": None, "checkToken": None,
-                "routes": [], "domainChanges": [],
+                "owner": False, "routes": [], "domainChanges": [],
                 "newHosts": [], "envApplied": None}
 
     def _load(self) -> dict:
@@ -153,6 +175,12 @@ class AppDomainService:
         except InvalidDomain:
             state["domain"] = state["display"] = None
             state["check"] = None
+        # хозяин Caddy (свои объекты подтверждены чтением). Файлы до флага:
+        # домен задан → считаем хозяином, чтобы обновление не выключило
+        # работающий сервер
+        state["owner"] = bool(state["domain"]) and (state["owner"] is True or (
+            "owner" not in (data if isinstance(data, dict) else {})
+            and state["managed"]))
         if not isinstance(state["lastDomain"], str):
             state["lastDomain"] = None
         for key in ("checkId", "checkToken"):
@@ -208,6 +236,53 @@ class AppDomainService:
             log.warning("app_domain.instance_id_not_saved", err=repr(e))
         return ident
 
+    def _takeover(self) -> bool:
+        return bool(getattr(self.config, "caddy_takeover", False))
+
+    def _load_passive(self) -> dict | None:
+        """Метка пассивного режима. Есть файл (даже нечитаемый) → пассивен.
+        HEDGEHOG_CADDY_TAKEOVER=1 при включённом Caddy метку удаляет."""
+        try:
+            raw = self._passive_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeError):
+            raw = ""
+        if self.enabled and self._takeover():
+            try:
+                self._passive_path.unlink()
+            except OSError as e:
+                log.warning("app_domain.passive_marker_not_removed", err=repr(e))
+            log.warning("app_domain.takeover")
+            return None
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = None
+        data = data if isinstance(data, dict) else {}
+        owner, since = data.get("ownerId"), data.get("since")
+        return {"passive": True,
+                "reason": str(data.get("reason") or "marker")[:64],
+                "ownerId": owner if isinstance(owner, str)
+                and _HEX_RE.match(owner) else None,
+                "since": since if isinstance(since, (int, float))
+                and not isinstance(since, bool) else None}
+
+    def _enter_passive(self, reason: str, owner: str | None) -> None:
+        """Caddy у другого Ёжика: записать метку и замолчать (один раз в лог)."""
+        self._passive = {"passive": True, "reason": reason, "ownerId": owner,
+                         "since": self.clock()}
+        self._checking = False
+        try:
+            self._passive_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._passive_path.with_suffix(".passive.tmp")
+            tmp.write_text(json.dumps(self._passive, indent=1) + "\n",
+                           encoding="utf-8")
+            os.replace(tmp, self._passive_path)
+        except OSError as e:           # до перезапуска пассивен и без файла
+            log.warning("app_domain.passive_marker_not_saved", err=repr(e))
+        log.warning("app_domain.passive", owner=owner, reason=reason)
+
     def _save(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._path.with_suffix(".json.tmp")
@@ -238,9 +313,24 @@ class AppDomainService:
 
     @property
     def available(self) -> bool:
-        """Возможность `app_domain` объявляется в hello: Caddy включён и его
-        admin API хотя бы раз ответил."""
-        return self.enabled and self._admin_seen
+        """Возможность `app_domain` объявляется в hello: Caddy включён, его
+        admin API хотя бы раз ответил, Caddy не занят другим Ёжиком (и его
+        сиротами) и мы либо уже хозяин, либо адрес ask привёл к нам самим."""
+        return bool(self.enabled and self._admin_seen and not self._held()
+                    and (self._owner_now() or self._ask_self or self._takeover()))
+
+    def _owner_now(self) -> bool:
+        return bool(self._state["owner"] and self.domain)
+
+    def _held(self) -> dict | None:
+        """Почему домен приложений здесь выключен из-за другого экземпляра:
+        метка пассивного режима либо временная придержка — {reason, ownerId}."""
+        return self._passive or self._block
+
+    @property
+    def passive(self) -> bool:
+        """Caddy управляет другой Ёжик — домен приложений здесь выключен."""
+        return self._passive is not None
 
     def domain_payload(self) -> dict:
         check = self._state["check"] or {}
@@ -263,6 +353,8 @@ class AppDomainService:
             "caddyOk": self._caddy_ok,
             "caddyReason": self._caddy_reason,
             "caddyConflicts": sorted(self._conflicts),
+            "caddyOwnerId": (self._held() or {}).get("ownerId"),
+            "passiveReason": self._passive["reason"] if self._passive else None,
         }
 
     def route_payload(self, route: dict) -> dict:
@@ -326,6 +418,12 @@ class AppDomainService:
             self._caddy_ok, self._caddy_reason = False, "disabled"
             log.info("app_domain.disabled")
             return
+        if self._passive:                # к Caddy не обращаемся вообще
+            self._caddy_ok, self._caddy_reason = False, "passive"
+            log.warning("app_domain.passive", owner=self._passive["ownerId"],
+                        reason=self._passive["reason"],
+                        since=self._passive["since"])
+            return
         await self.apply_env_domain(self.config.app_domain_env)
         if self._loop_task is None:
             self._loop_task = asyncio.create_task(self._loop(),
@@ -340,6 +438,9 @@ class AppDomainService:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._loop_task = self._check_task = None
         self._tasks.clear()
+        await self._stop_internal_listener()
+
+    async def _stop_internal_listener(self) -> None:
         if self._ask_runner is not None:
             runner, self._ask_runner = self._ask_runner, None
             await runner.cleanup()
@@ -367,14 +468,19 @@ class AppDomainService:
                 raise
             except Exception as e:  # noqa: BLE001 — цикл не должен умереть
                 log.error("app_domain.tick_failed", err=repr(e))
+            if self._passive:            # пассивному фон не нужен
+                return
             await asyncio.sleep(self.TICK)
 
     async def tick(self) -> None:
         """Один шаг фона: сверка Caddy, перепроверка домена, здоровье маршрутов."""
+        if self._passive:
+            return
         now = self.clock()
         if (not self._last_reconcile
                 or now - self._last_reconcile >= self.RECONCILE_INTERVAL):
             await self.reconcile()
+            await self.apply_env_domain(self.config.app_domain_env)
         if self.domain and not self._check_running():
             due = (self._state["check"] or {}).get("nextCheckAt")
             if due is None or now >= due:
@@ -391,8 +497,10 @@ class AppDomainService:
         """HEDGEHOG_APP_DOMAIN: применить как set_app_domain, если домен не
         задан. Один раз на значение — снятый пользователем домен не возвращаем."""
         raw = (raw or "").strip()
-        if not raw or self.domain or not self.enabled:
+        if not raw or self.domain or not self.enabled or self._passive:
             return
+        if not self.available:
+            return          # Caddy ещё не ответил / мы для него не тот Ёжик — позже
         try:
             domain, _ = normalize_domain(raw)
         except InvalidDomain as e:
@@ -414,7 +522,8 @@ class AppDomainService:
     def ask_allowed(self, host: str) -> bool:
         """Можно ли Caddy выпускать сертификат: только активные хосты реестра."""
         host = (host or "").strip().lower().rstrip(".")
-        return bool(host) and any(h == host for h, _ in self._active_routes())
+        return bool(host) and not self._passive and any(
+            h == host for h, _ in self._active_routes())
 
     async def _ask_handler(self, request):
         from aiohttp import web
@@ -507,31 +616,184 @@ class AppDomainService:
         чужой сайт не перехватываем. → применено ли (False — причина в
         `caddyReason`, реестр цел, фон повторит)."""
         async with self._caddy_lock:
+            before = self._held_view()
             applied, reason, conflicts = await self._reconcile_locked()
             if applied and conflicts:
                 reason = ("host_conflict" if "host_conflict" in conflicts.values()
                           else "orphan_policy")
             ok = None if applied is None else bool(applied and not conflicts)
             if (ok, reason) != (self._caddy_ok, self._caddy_reason):
-                if ok is False:
+                if ok is False and reason not in self._HELD_REASONS:  # свой лог
                     log.warning("app_domain.caddy_not_applied", reason=reason,
                                 conflicts=sorted(conflicts))
-                elif self._caddy_ok is False:
+                elif self._caddy_ok is False and ok is not False:
                     log.info("app_domain.caddy_recovered")
             self._last_reconcile = self.clock()
             self._applied, self._conflicts = applied, conflicts
             self._caddy_ok, self._caddy_reason = ok, reason
-            return bool(applied)
+        if self._held_view() != before:
+            await self._send_domain()        # подключённым: причина и чей Caddy
+        return bool(applied)
+
+    _HELD_REASONS = ("passive", "orphan_objects", "foreign_pending")
+
+    def _held_view(self) -> tuple:
+        held = self._held()
+        return (self.passive, held["reason"], held["ownerId"]) if held else ()
+
+    async def _probe_own_ask(self, *, fresh: bool = False) -> str | None:
+        """Кто отвечает по НАШЕМУ адресу ask. Свой id помним ASK_CHECK_TTL,
+        любой другой ответ — ASK_RETRY (слушатель мог ещё не подняться)."""
+        now, me = self.clock(), self._state["instanceId"]
+        ttl = self.ASK_CHECK_TTL if self._ask_last == me else self.ASK_RETRY
+        if (fresh or self._ask_probed is None
+                or now - self._ask_probed >= ttl):
+            self._ask_probed = now
+            got = await self.ask_probe(self.config.caddy_ask_url)
+            self._ask_last = got if isinstance(got, str) else None
+            if self._ask_last == me:
+                self._ask_self = True
+                self._ask_not_self = False
+            elif not self._ask_self and self._ask_not_self != (self._ask_last,):
+                # возможность app_domain придержана: для Caddy мы не тот Ёжик
+                self._ask_not_self = (self._ask_last,)
+                log.info("app_domain.ask_not_self", url=self.config.caddy_ask_url,
+                         answered=self._ask_last)
+        return self._ask_last
+
+    async def _instance_alive(self, config, other: str, *, fresh: bool) -> bool:
+        """Жив ли экземпляр, чьи объекты лежат в Caddy: отвечает ли он своим id
+        по адресу из своего разрешения on-demand (`hh_<id>_ask`) или по нашему
+        адресу ask. Нет адреса или никто не ответил — это сироты."""
+        now = self.clock()
+        if (not fresh and self._alive_probe and self._alive_probe[0] == other
+                and now - self._alive_probe[1] < self.ASK_CHECK_TTL):
+            return False
+        ask = app_ingress.find_own_objects(config, f"hh_{other}_").get(
+            f"hh_{other}_ask") or {}
+        urls = [u for u in (ask.get("endpoint"), self.config.caddy_ask_url)
+                if isinstance(u, str) and u.startswith(("http://", "https://"))]
+        self._superseded = None
+        for url in dict.fromkeys(urls):
+            got = await self.ask_probe(url)
+            if got == other:
+                self._alive_probe = None
+                return True
+            if got == self._state["instanceId"] and url == ask.get("endpoint"):
+                self._superseded = other         # его адрес теперь — мы сами
+        self._alive_probe = (other, now)
+        return False
+
+    async def _assess(self, config) -> tuple[str, str] | None:
+        """Можно ли нам управлять этим Caddy → None либо (причина, чей id):
+
+        `foreign_objects` / `ask_other_instance` — Caddy управляет другой, живой
+        Ёжик (его объекты `hh_<id>_…` в конфиге и он отвечает; либо он отвечает
+        по нашему адресу ask) — подтверждено дважды, уходим в пассивный режим;
+        `foreign_pending` — то же, но видели один раз: ждём второго чтения;
+        `orphan_objects` — объекты другого экземпляра есть, а сам он не
+        отвечает: ничего не пишем, но и метку не ставим.
+
+        Уступаем, только пока сами не хозяин: хозяин — тот, чьи объекты в Caddy
+        подтверждены чтением (флаг `owner`, живёт, пока задан домен). Оба успели
+        записать объекты одновременно — остаётся держатель разрешения on-demand,
+        иначе меньший id."""
+        me = self._state["instanceId"]
+        if self._owner_now():
+            self._suspect = None
+            return None
+        others = app_ingress.hedgehog_instances(config)
+        mine = others.pop(me, set())
+        if self._takeover():
+            self._suspect = None
+            if mine and self.domain:
+                self._state["owner"] = True
+                self._save()
+            return None
+        again = self._suspect is not None
+        found = None
+        if others:
+            holder = next((i for i in sorted(others)
+                           if f"hh_{i}_ask" in others[i]), None)
+            first = holder or min(others)
+            if not mine or (f"hh_{me}_ask" not in mine
+                            and (holder is not None or first < me)):
+                alive = await self._instance_alive(config, first, fresh=again)
+                found = ("foreign_objects" if alive else "orphan_objects", first)
+        if found is None and (not mine or not self._ask_self):
+            got = await self._probe_own_ask(fresh=again)
+            if not mine and got and _HEX_RE.match(got) and got != me:
+                found = ("ask_other_instance", got)
+        if found is None or found[0] == "orphan_objects":
+            self._suspect = None
+            if found is None and mine and self.domain:
+                self._state["owner"] = True
+                self._save()
+            return found
+        now = self.mono()
+        if self._suspect and self._suspect[:2] == found:
+            if now - self._suspect[2] >= self.CONFIRM_GAP:
+                self._suspect = None
+                return found                     # второе подтверждение
+        else:
+            self._suspect = (*found, now)
+        return "foreign_pending", found[1]
+
+    def _hold(self, reason: str | None, owner: str | None = None, ids=()) -> None:
+        """Придержать домен приложений без метки на диске (или отпустить)."""
+        block = {"reason": reason, "ownerId": owner} if reason else None
+        if block and reason == "orphan_objects" and self._superseded == owner:
+            block["superseded"] = True
+        if block == self._block:
+            return
+        if block and block.get("superseded"):
+            log.warning(
+                "app_domain.orphan_objects", owner=owner, objects=sorted(ids),
+                superseded=True,
+                hint="superseded: the ask address stamped by that instance now "
+                "answers with THIS instance's id, so these objects most likely "
+                "belong to this server's previous installation (data volume "
+                "reset). They are not adopted automatically: remove them "
+                "(DELETE <caddy admin>/id/<object>, or restart Caddy) or set "
+                "HEDGEHOG_CADDY_TAKEOVER=1")
+        elif reason == "orphan_objects":
+            log.warning(
+                "app_domain.orphan_objects", owner=owner, objects=sorted(ids),
+                hint="Caddy holds objects of another Hedgehog instance that "
+                "does not answer; the app domain stays off until they are "
+                "removed (DELETE <caddy admin>/id/<object>, or restart Caddy) "
+                "or HEDGEHOG_CADDY_TAKEOVER=1 is set; or the owning Hedgehog "
+                "is alive but unreachable from this network — then set "
+                "HEDGEHOG_CADDY_ADMIN=off on this instance; do not delete its "
+                "objects")
+        elif reason:
+            log.info("app_domain.foreign_pending", owner=owner)
+        elif self._block:
+            log.info("app_domain.hold_released", was=self._block["reason"])
+        self._block = block
 
     async def _reconcile_locked(self) -> tuple[bool | None, str | None, dict]:
         if not self.enabled:
             return False, "disabled", {}
+        if self._passive:
+            return False, "passive", {}      # ни чтения, ни записи
         try:
             config = await self.caddy.get_config()
         except CaddyUnavailable:
             return False, "unreachable", {}
-        self._admin_seen = True
         await self._start_internal_listener()
+        verdict = await self._assess(config)
+        if verdict and verdict[0] in ("foreign_objects", "ask_other_instance"):
+            self._hold(None)
+            self._enter_passive(*verdict)
+            await self._stop_internal_listener()
+            return False, "passive", {}
+        if verdict:
+            self._hold(*verdict, ids=app_ingress.find_own_objects(
+                config, f"hh_{verdict[1]}_"))
+            return False, verdict[0], {}
+        self._hold(None)
+        self._admin_seen = True
         if not self._state["managed"]:
             return None, None, {}            # домен не задавали — не трогаем
         prefix = self._prefix()
@@ -540,6 +802,13 @@ class AppDomainService:
         ops, reason = app_ingress.plan_caddy_ops(config, prefix, desired)
         if reason:
             return False, reason, conflicts
+        if (ops and not self._owner_now() and not self._takeover()
+                and not app_ingress.find_own_objects(config, prefix)):
+            # первая запись в Caddy (даже одна метка проверки) — только если
+            # адрес ask прямо сейчас ведёт на нас: иначе мы тут не тот Ёжик,
+            # которого видит Caddy, и заняли бы его у настоящего
+            if await self._probe_own_ask(fresh=True) != self._state["instanceId"]:
+                return False, "ask_unreachable", conflicts
         if desired["ask"] is not None and not await self._ask_is_self():
             return False, "ask_unreachable", conflicts
         try:
@@ -620,6 +889,7 @@ class AppDomainService:
                 self._cancel_check()
                 self._state["domain"] = self._state["display"] = None
                 self._state["check"] = None
+                self._state["owner"] = False     # Caddy отпущен
                 self._state["checkId"] = self._state["checkToken"] = None
                 self._save()
                 log.info("app_domain.removed")
@@ -670,7 +940,7 @@ class AppDomainService:
     def _start_check(self, *, visible: bool) -> None:
         """Запустить проверку домена фоном. visible — клиент видит `checking`
         и получит итог, даже если он не изменился."""
-        if not self.domain:
+        if not self.domain or self._passive:
             return
         if self._check_running():
             self._checking = self._checking or visible
@@ -697,7 +967,8 @@ class AppDomainService:
             result = {"status": "dns_error", "root": _empty_side(),
                       "wildcard": _empty_side(), "proxied": False, "ours": [],
                       "resolver": "public", "checkedAt": now, "nextCheckAt": now + self.RECHECK_NOT_OK}
-        if self.domain != domain:
+        if self.domain != domain or self._passive:
+            self._checking = False
             return
         visible = visible or self._checking
         before = self._substance(self._state["check"])
@@ -828,9 +1099,34 @@ class AppDomainService:
     def _publish_status(self, caddy_ok: bool) -> str:
         return "active" if caddy_ok else "caddy_unavailable"
 
+    def _refuse_agent(self) -> None:
+        """Инструменты агента, пока домен приложений выключен из-за другого
+        экземпляра, — понятный отказ."""
+        held = self._held()
+        if not held:
+            return
+        who = f" ({held['ownerId']})" if held["ownerId"] else ""
+        if held["reason"] == "orphan_objects":
+            text = ("App publishing is turned off on this Hedgehog: the Caddy "
+                    "web server of this machine still holds objects of another "
+                    f"Hedgehog instance{who} that does not answer (leftovers). "
+                    "Nothing can be published, unpublished or listed until the "
+                    "server administrator removes them (see the Caddy section "
+                    "of the deploy README) or sets HEDGEHOG_CADDY_TAKEOVER=1; "
+                    "tell the user.")
+        else:
+            text = ("App publishing is turned off on this Hedgehog: the Caddy "
+                    "web server of this machine is managed by another Hedgehog "
+                    f"instance{who}. Nothing can be published, unpublished or "
+                    "listed from here; tell the user. Only the server "
+                    "administrator can change this (HEDGEHOG_CADDY_TAKEOVER=1).")
+        raise AppError(Err.APP_DOMAIN_UNAVAILABLE, text,
+                       reason=held["reason"], ownerId=held["ownerId"])
+
     async def publish(self, chat_id: str | None, port, name=None) -> dict:
         """app_publish: завести маршрут <name>.<домен> (без name — корень) на
         порт хоста. Повтор с тем же портом возвращает существующий маршрут."""
+        self._refuse_agent()
         port_n = self._as_port(port)
         if port_n is None or not self.PORT_MIN <= port_n <= self.PORT_MAX:
             raise AppError("BAD_PORT", f"port must be an integer in "
@@ -915,6 +1211,7 @@ class AppDomainService:
 
     async def unpublish(self, ref: str) -> dict:
         """app_unpublish для агента."""
+        self._refuse_agent()
         view, caddy_ok = await self.remove_route(ref)
         await self._send_routes()
         out = {"routeId": view["routeId"], "host": view["host"],
@@ -924,6 +1221,7 @@ class AppDomainService:
         return out
 
     def list_for_agent(self) -> dict:
+        self._refuse_agent()
         payload = self.domain_payload()
         return {"domain": payload["domain"], "domainStatus": payload["status"],
                 "wildcardDns": payload["wildcard"]["matches"],
@@ -939,7 +1237,8 @@ class AppDomainService:
             for r in mine:
                 r["chatId"] = None
             self._save()
-        await self._send_routes()
+        if not self._passive:
+            await self._send_routes()
 
     async def _host_is_ours(self, route: dict) -> bool:
         """DNS хоста маршрута ведёт на этот сервер (иначе сертификат не
@@ -961,6 +1260,8 @@ class AppDomainService:
     async def check_routes(self) -> None:
         """upstreamOk (порт приложения отвечает) и certStatus каждого маршрута;
         при изменении — рассылка app_routes."""
+        if self._passive:
+            return
         caddy_host = urlsplit(self.config.caddy_admin_url or "").hostname \
             or "127.0.0.1"
 
@@ -1017,13 +1318,41 @@ class AppDomainService:
         await self.hub.send_global(conn_id, make_error(
             code, i18n.Msg(key, **args), related=frame.id))
 
+    async def _refuse_passive(self, conn_id: int, frame, *,
+                              domain: str | None = None) -> bool:
+        """Домен приложений выключен из-за другого экземпляра (пассивный режим,
+        сироты, ожидание подтверждения): кадры §25 → APP_DOMAIN_UNAVAILABLE."""
+        held = self._held()
+        if not held and domain and self._admin_seen and not self.available:
+            # Caddy ответил, но адрес ask ведёт не на нас: для Caddy мы не тот
+            # Ёжик — домен не принимаем и не сохраняем
+            held = {"reason": "ask_unreachable", "ownerId": None}
+        if not held:
+            return False
+        key = {"orphan_objects": "app_domain.unavailable_orphan",
+               "ask_unreachable": "app_domain.unavailable_ask"}.get(
+                   held["reason"], "app_domain.unavailable")
+        await self._error(conn_id, frame, Err.APP_DOMAIN_UNAVAILABLE, key,
+                          reason=held["reason"], ownerId=held["ownerId"])
+        return True
+
     async def _h_get_app_domain(self, conn_id, frame, p):
+        if await self._refuse_passive(conn_id, frame):
+            return
         if (p.recheck and self.domain and not self._checking
                 and self.clock() - self._check_started >= self.RECHECK_MIN_INTERVAL):
             self._start_check(visible=True)
         await self._send_domain(conn_id, frame.id, others=False)
 
     async def _h_set_app_domain(self, conn_id, frame, p):
+        if (p.domain is not None and self.enabled and not self._passive
+                and not self._owner_now()):
+            # ещё не хозяин Caddy: до первой записи — свежий взгляд, не занял
+            # ли его другой Ёжик (иначе узнали бы только при следующей сверке)
+            self._ask_probed = None
+            await self.reconcile()
+        if await self._refuse_passive(conn_id, frame, domain=p.domain):
+            return
         had_routes = bool(self._state["routes"])
         try:
             changed = await self.set_domain(p.domain)
@@ -1054,9 +1383,13 @@ class AppDomainService:
             await self._send_routes()            # host/url/active изменились
 
     async def _h_list_app_routes(self, conn_id, frame, p):
+        if await self._refuse_passive(conn_id, frame):
+            return
         await self._send_routes(conn_id, frame.id, others=False)
 
     async def _h_delete_app_route(self, conn_id, frame, p):
+        if await self._refuse_passive(conn_id, frame):
+            return
         try:
             _, caddy_ok = await self.remove_route(p.routeId)
         except AppError:

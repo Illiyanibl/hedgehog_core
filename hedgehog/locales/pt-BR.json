@@ -80,5 +80,8 @@
   "app_domain.invalid_domain": "Este não é um nome de domínio válido",
   "app_domain.rate_limited": "Muitas trocas de domínio em 24 horas. Tente novamente mais tarde",
   "app_domain.route_not_found": "Rota do aplicativo não encontrada",
-  "app_domain.caddy_unavailable": "O servidor web (Caddy) está indisponível. A alteração foi salva e será aplicada quando ele voltar"
+  "app_domain.caddy_unavailable": "O servidor web (Caddy) está indisponível. A alteração foi salva e será aplicada quando ele voltar",
+  "app_domain.unavailable": "O domínio e o servidor web (Caddy) deste servidor são gerenciados por outro Hedgehog. O domínio de aplicativos está desativado aqui",
+  "app_domain.unavailable_orphan": "O servidor web (Caddy) ainda contém registros de outra instalação que não responde. O domínio de aplicativos fica desativado até que o administrador do servidor os remova. Se aquela instalação está em execução, mas inacessível a partir desta rede, o administrador deve definir HEDGEHOG_CADDY_ADMIN=off aqui e não excluir os registros dela",
+  "app_domain.unavailable_ask": "O servidor web (Caddy) não está conectado a este servidor: o endereço de verificação de certificados dele não leva até aqui. O domínio de aplicativos não pode ser definido aqui"
 }

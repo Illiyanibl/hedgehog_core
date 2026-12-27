@@ -80,5 +80,8 @@
   "app_domain.invalid_domain": "有効なドメイン名ではありません",
   "app_domain.rate_limited": "24時間以内のドメイン変更回数が多すぎます。後でもう一度お試しください",
   "app_domain.route_not_found": "アプリのルートが見つかりません",
-  "app_domain.caddy_unavailable": "ウェブサーバー（Caddy）を利用できません。変更は保存済みで、復旧後に適用されます"
+  "app_domain.caddy_unavailable": "ウェブサーバー（Caddy）を利用できません。変更は保存済みで、復旧後に適用されます",
+  "app_domain.unavailable": "このサーバーのドメインとウェブサーバー (Caddy) は別の Hedgehog が管理しています。ここではアプリ用ドメインは無効です",
+  "app_domain.unavailable_orphan": "ウェブサーバー (Caddy) に、応答しない別のインストールの設定が残っています。サーバー管理者が削除するまで、アプリ用ドメインは無効です。そのインストールが動作中でこのネットワークから到達できないだけの場合は、管理者がここで HEDGEHOG_CADDY_ADMIN=off を設定し、その設定は削除しないでください",
+  "app_domain.unavailable_ask": "ウェブサーバー (Caddy) はこのサーバーに接続されていません。証明書確認用のアドレスがここを指していません。ここではアプリ用ドメインを設定できません"
 }

@@ -80,5 +80,8 @@
   "app_domain.invalid_domain": "Ini bukan nama domain yang valid",
   "app_domain.rate_limited": "Terlalu banyak pergantian domain dalam 24 jam. Coba lagi nanti",
   "app_domain.route_not_found": "Rute aplikasi tidak ditemukan",
-  "app_domain.caddy_unavailable": "Server web (Caddy) tidak tersedia. Perubahan disimpan dan akan diterapkan setelah server kembali aktif"
+  "app_domain.caddy_unavailable": "Server web (Caddy) tidak tersedia. Perubahan disimpan dan akan diterapkan setelah server kembali aktif",
+  "app_domain.unavailable": "Domain dan server web (Caddy) di server ini dikelola oleh Hedgehog lain. Domain aplikasi dinonaktifkan di sini",
+  "app_domain.unavailable_orphan": "Server web (Caddy) masih menyimpan catatan dari instalasi lain yang tidak merespons. Domain aplikasi dinonaktifkan sampai administrator server menghapusnya. Jika instalasi itu berjalan tetapi tidak terjangkau dari jaringan ini, administrator perlu menyetel HEDGEHOG_CADDY_ADMIN=off di sini dan tidak menghapus catatannya",
+  "app_domain.unavailable_ask": "Server web (Caddy) tidak terhubung ke server ini: alamat pemeriksaan sertifikatnya tidak mengarah ke sini. Domain aplikasi tidak dapat diatur di sini"
 }

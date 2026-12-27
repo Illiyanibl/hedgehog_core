@@ -80,5 +80,8 @@
   "app_domain.invalid_domain": "Das ist kein gültiger Domainname",
   "app_domain.rate_limited": "Zu viele Domainwechsel in 24 Stunden. Bitte später erneut versuchen",
   "app_domain.route_not_found": "App-Route nicht gefunden",
-  "app_domain.caddy_unavailable": "Der Webserver (Caddy) ist nicht erreichbar. Die Änderung ist gespeichert und wird angewendet, sobald er wieder läuft"
+  "app_domain.caddy_unavailable": "Der Webserver (Caddy) ist nicht erreichbar. Die Änderung ist gespeichert und wird angewendet, sobald er wieder läuft",
+  "app_domain.unavailable": "Die Domain und der Webserver (Caddy) auf diesem Server werden von einem anderen Hedgehog verwaltet. Die App-Domain ist hier deaktiviert",
+  "app_domain.unavailable_orphan": "Der Webserver (Caddy) enthält noch Einträge einer anderen Installation, die nicht antwortet. Die App-Domain ist deaktiviert, bis der Serveradministrator sie entfernt. Falls jene Installation läuft, aber aus diesem Netzwerk nicht erreichbar ist, sollte der Administrator hier HEDGEHOG_CADDY_ADMIN=off setzen und ihre Einträge nicht löschen",
+  "app_domain.unavailable_ask": "Der Webserver (Caddy) ist nicht mit diesem Server verbunden: Seine Adresse für die Zertifikatsprüfung führt nicht hierher. Die App-Domain kann hier nicht festgelegt werden"
 }

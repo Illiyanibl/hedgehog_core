@@ -25,8 +25,8 @@ from ...config import write_secret_file
 from ...core.auth import AuthManager
 from ...core import models
 from ...core.gateways import omniroute as omniroute_gw
-from ...core import (agy_auth, auth_store, cli_registry, codex_auth,
-                     grok_auth, key_probe, secrets_redact)
+from ...core import (agy_auth, auth_store, claude_session, cli_registry,
+                     codex_auth, grok_auth, key_probe, secrets_redact)
 from ...core.agy_auth import AgyAuthManager
 from ...core.codex_auth import CodexAuthManager
 from ...core.grok_auth import GrokAuthManager
@@ -73,6 +73,18 @@ class CliAuthService:
         # отдают AUTH_REQUIRED (кэш моделей хранит OK последней удачной пробы),
         # пока не будет удачной пробы, реального входа или смены способа.
         self._cli_token_rejected: set[str] = set()
+        # §auth-status: Claude успешно ответил на ход — вход рабочий, даже если
+        # источник кредов нам неизвестен (не даём статусу остаться
+        # AUTH_REQUIRED при работающем CLI). Хранится в data/ (переживает
+        # рестарт); сбрасывается отказом на ходе, входом, выходом и сменой
+        # способа. См. свойство _claude_auth_proven.
+        self._claude_proven_cache: bool | None = None
+        # Отпечаток файлов входа на момент пометки «отвергнут»: изменился —
+        # вход обновили снаружи (`claude /login`), пометку снимаем.
+        # Пометка Claude хранится и в data/ (вместе с отпечатком): отозванный
+        # токен остаётся AUTH_REQUIRED и после рестарта, пока файл не сменят.
+        self._claude_rejected_sig: tuple | None = None
+        self._load_claude_rejected()
         # §netwait: текущая login-операция (single-flight): {op_id,conn_id,phase,
         # slow_task,hard_task}. Логин глобальный → таймеры отдельно от _ops.
         self._login_op: dict[str, Any] | None = None
@@ -351,6 +363,7 @@ class CliAuthService:
         await self.host._reset_all_chat_models()    # §models L2: выбор мог протухнуть
         await self.host._restart_cli_sessions(models.DEFAULT_CLI_TYPE)
         self.host._invalidate_models_cache()   # §models: сбросить/переобновить
+        self._reset_claude_auth_marks()        # §auth-status
         await self.host._broadcast_cli_status(models.DEFAULT_CLI_TYPE)
         log.info("auth.logout")
         return
@@ -377,6 +390,7 @@ class CliAuthService:
         # подхватил env CLAUDE_CODE_OAUTH_TOKEN на следующем user_msg.
         await self.host._restart_cli_sessions(models.DEFAULT_CLI_TYPE)
         self.host._invalidate_models_cache()   # §models: список мог смениться
+        self._reset_claude_auth_marks()        # §auth-status
         await self.host._broadcast_cli_status(models.DEFAULT_CLI_TYPE)
 
     # -- login single-flight: таймеры на сетевые под-ожидания (M2) --
@@ -418,8 +432,18 @@ class CliAuthService:
     # ---------- публичный API для хоста и соседних сервисов ----------
 
     def token_rejected(self, cli: str) -> bool:
-        """MED-1: CLI ответил 401 при живом токене подписки."""
-        return cli in self._cli_token_rejected
+        """MED-1: CLI ответил 401 при живом токене подписки. §auth-status: у
+        Claude пометка снимается сама, если файлы входа с тех пор изменились."""
+        if cli not in self._cli_token_rejected:
+            return False
+        if (cli == models.DEFAULT_CLI_TYPE
+                and self._claude_rejected_sig is not None
+                and claude_session.claude_credentials_signature(self.config)
+                != self._claude_rejected_sig):
+            log.info("auth.claude_credentials_changed")
+            self._claude_unmark_rejected()
+            return False
+        return True
 
     def clear_token_rejected(self, cli: str) -> bool:
         """MED-1: снять отметку (токен снова работает). True — была снята."""
@@ -427,6 +451,132 @@ class CliAuthService:
             self._cli_token_rejected.discard(cli)
             return True
         return False
+
+    # ---------- §auth-status: статус входа Claude по подписке ----------
+
+    @property
+    def _claude_proven_file(self):
+        return self.config.data_dir / "claude_auth_proven"
+
+    @property
+    def _claude_auth_proven(self) -> bool:
+        if self._claude_proven_cache is None:
+            try:
+                self._claude_proven_cache = self._claude_proven_file.exists()
+            except OSError:
+                self._claude_proven_cache = False
+        return self._claude_proven_cache
+
+    @_claude_auth_proven.setter
+    def _claude_auth_proven(self, value: bool) -> None:
+        value = bool(value)
+        if value == self._claude_auth_proven:
+            return
+        self._claude_proven_cache = value
+        try:
+            if value:
+                self.config.data_dir.mkdir(parents=True, exist_ok=True)
+                self._claude_proven_file.write_text("1\n")
+            else:
+                self._claude_proven_file.unlink(missing_ok=True)
+        except OSError as e:           # не сохранили — действует до рестарта
+            log.warning("auth.claude_proven_persist_failed", err=str(e))
+
+    @property
+    def _claude_rejected_file(self):
+        return self.config.data_dir / "claude_auth_rejected"
+
+    def _load_claude_rejected(self) -> None:
+        """Старт: поднять сохранённую пометку «вход отвергнут» (с отпечатком
+        файлов входа на момент отказа — по нему она снимется сама)."""
+        try:
+            data = json.loads(self._claude_rejected_file.read_text())
+            sig = tuple(data["sig"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        self._cli_token_rejected.add(models.DEFAULT_CLI_TYPE)
+        self._claude_rejected_sig = sig
+
+    def _claude_mark_rejected(self) -> None:
+        self._cli_token_rejected.add(models.DEFAULT_CLI_TYPE)
+        self._claude_rejected_sig = (
+            claude_session.claude_credentials_signature(self.config))
+        try:
+            self.config.data_dir.mkdir(parents=True, exist_ok=True)
+            self._claude_rejected_file.write_text(
+                json.dumps({"sig": list(self._claude_rejected_sig)}))
+        except OSError as e:           # не сохранили — действует до рестарта
+            log.warning("auth.claude_rejected_persist_failed", err=str(e))
+
+    def _claude_unmark_rejected(self) -> None:
+        self._cli_token_rejected.discard(models.DEFAULT_CLI_TYPE)
+        self._claude_rejected_sig = None
+        try:
+            self._claude_rejected_file.unlink(missing_ok=True)
+        except OSError as e:
+            log.warning("auth.claude_rejected_persist_failed", err=str(e))
+
+    def _claude_subscription(self) -> bool:
+        return (auth_store.active_method(self.config, models.DEFAULT_CLI_TYPE)
+                == auth_store.SUBSCRIPTION)
+
+    def claude_creds_missing(self, cli: str) -> bool:
+        """Claude на подписке, источников входа нет и удачный ход вход не
+        доказал → cli_status/hello отдают AUTH_REQUIRED."""
+        return (cli == models.DEFAULT_CLI_TYPE
+                and self._claude_subscription()
+                and not self._claude_auth_proven
+                and not claude_session.claude_credentials_present(self.config))
+
+    def claude_auth_required(self, cli: str) -> bool:
+        """Claude сейчас «не авторизован»: источников входа нет либо CLI
+        отверг вход на ходе. Общий признак для cli_status/hello и models_list."""
+        return (cli == models.DEFAULT_CLI_TYPE
+                and (self.claude_creds_missing(cli) or self.token_rejected(cli)))
+
+    def _reset_claude_auth_marks(self) -> None:
+        """Вход/выход/смена способа: прежние пометки к новому способу не
+        относятся (cli_status рассылает вызывающий)."""
+        self._claude_unmark_rejected()
+        self._claude_auth_proven = False
+
+    async def _claude_status_changed(self) -> None:
+        """Статус входа Claude сменился на ходе: cli_status клиентам multi_cli
+        и models_list всем (старый клиент видит статус только там)."""
+        await self.host._broadcast_cli_status(models.DEFAULT_CLI_TYPE)
+        await self.host._push_models_list(models.DEFAULT_CLI_TYPE)
+
+    async def on_chat_auth_ok(self) -> None:
+        """Хук claude-сессии: модель ответила на ход (не ошибка). На подписке
+        снимаем пометку «не авторизован»; рассылка — только если статус
+        действительно сменился (хук зовётся на каждом ходе)."""
+        cli = models.DEFAULT_CLI_TYPE
+        if self._claude_auth_proven and cli not in self._cli_token_rejected:
+            return
+        if not self._claude_subscription():
+            return
+        was_required = self.claude_auth_required(cli)
+        self._claude_auth_proven = True
+        self._claude_unmark_rejected()
+        if was_required:
+            log.info("auth.claude_proven_by_turn")
+            await self._claude_status_changed()
+
+    async def on_chat_auth_rejected(self) -> None:
+        """Хук claude-сессии: CLI вернул ОШИБОЧНЫЙ результат «не залогинен»
+        (не исключение — там признак берётся из stderr и бывает ложным). На
+        подписке помечаем статус: hello/cli_status/models_list обязаны это
+        показать (кэш моделей хранит OK). Рассылка — только на переходе: хук
+        зовётся на каждом неудачном ходе. Ключ/шлюз — статус не трогаем."""
+        if not self._claude_subscription():
+            return
+        cli = models.DEFAULT_CLI_TYPE
+        was_required = self.claude_auth_required(cli)
+        self._claude_auth_proven = False
+        self._claude_mark_rejected()
+        log.info("auth.claude_rejected", transition=not was_required)
+        if not was_required:
+            await self._claude_status_changed()
 
     async def abort_login_if(self, op_id: str) -> None:
         """op_abort: прервать текущий вход, если это операция op_id; иначе no-op."""
@@ -460,7 +610,7 @@ class CliAuthService:
         не повод запускать setup-token, который юзер не завершит → через 600с
         ложный глобальный auth_result «...600s» (а модель при этом отвечает). Чат
         уже получил Err.AUTH_REQUIRED до вызова хука. Для подписки/без режима —
-        прежнее поведение (авто-старт)."""
+        прежнее поведение (авто-старт). Статус помечает on_chat_auth_rejected."""
         mode = self.config.load_auth_config().get("mode")
         if mode in ("omniroute", "apikey"):
             log.info("auth.skip_oauth_on_alt_mode", mode=mode)
@@ -573,6 +723,7 @@ class CliAuthService:
         await self.host._reset_all_chat_models()    # §models L2: выбор мог протухнуть
         await self.host._restart_cli_sessions(models.DEFAULT_CLI_TYPE)
         self.host._invalidate_models_cache()   # §models: список зависит от ключа
+        self._reset_claude_auth_marks()        # §auth-status
         await self.host._broadcast_cli_status(models.DEFAULT_CLI_TYPE)
         log.info("auth.apikey_activated", base_url=base_url or "anthropic")
         return True, None
@@ -627,6 +778,7 @@ class CliAuthService:
         await self.host._reset_all_chat_models()    # §models L2: выбор мог протухнуть
         await self.host._restart_cli_sessions(models.DEFAULT_CLI_TYPE)
         self.host._invalidate_models_cache()   # §models: список зависит от шлюза
+        self._reset_claude_auth_marks()        # §auth-status
         await self.host._broadcast_cli_status(models.DEFAULT_CLI_TYPE)
         return True, None
 

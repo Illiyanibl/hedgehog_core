@@ -879,7 +879,9 @@ def build_hedgehog_mcp(session):
         "of the app (you cannot set or change the domain); BAD_PORT; BAD_NAME; "
         "ROUTE_CONFLICT — the name is already published to another port "
         "(app_unpublish it first); RATE_LIMITED — too many routes/new hosts "
-        "(see retryAt, epoch seconds). Use app_list to see the domain, its DNS "
+        "(see retryAt, epoch seconds); APP_DOMAIN_UNAVAILABLE — this server's "
+        "web server is managed by another Hedgehog instance, publishing is "
+        "off here (tell the user). Use app_list to see the domain, its DNS "
         "status and existing routes.",
         {"type": "object",
          "properties": {

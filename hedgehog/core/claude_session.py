@@ -329,6 +329,119 @@ def build_auth_env(config: Config) -> tuple[dict[str, str], str | None]:
     return env, model_override
 
 
+# Переменные, с которыми Claude CLI авторизуется сам — из окружения Ёжика (CLI
+# его наследует) или из блока `env` настроек CLI: токен/ключ, свой адрес API
+# (прокси, который подставляет ключ сам) либо облачный провайдер.
+_CLAUDE_AUTH_ENV = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY",
+                    "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL")
+_CLAUDE_PROVIDER_ENV = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+                        "CLAUDE_CODE_USE_FOUNDRY")
+# Настройки, навязанные администратором машины (выше пользовательских).
+CLAUDE_MANAGED_SETTINGS = Path("/etc/claude-code/managed-settings.json")
+
+
+def _claude_home() -> Path | None:
+    """Домашний каталог; None, если его не определить (нет HOME и записи в
+    passwd) — тогда файлов «в доме» просто нет."""
+    try:
+        return Path.home()
+    except (RuntimeError, KeyError, OSError):
+        return None
+
+
+def _claude_config_dir() -> Path | None:
+    """Каталог настроек Claude CLI: $CLAUDE_CONFIG_DIR либо ~/.claude."""
+    custom = (os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
+    if custom:
+        return Path(custom)
+    home = _claude_home()
+    return home / ".claude" if home is not None else None
+
+
+def _claude_global_config() -> Path | None:
+    """Общий файл состояния CLI (.claude.json): в $CLAUDE_CONFIG_DIR, если он
+    задан, иначе в домашнем каталоге."""
+    custom = (os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
+    if custom:
+        return Path(custom) / ".claude.json"
+    home = _claude_home()
+    return home / ".claude.json" if home is not None else None
+
+
+def _env_has_claude_auth(env) -> bool:
+    def val(key: str) -> str:
+        v = env.get(key)
+        return v.strip() if isinstance(v, str) else ("" if v is None else str(v))
+    if any(val(k) for k in _CLAUDE_AUTH_ENV):
+        return True
+    return any(val(k).lower() not in ("", "0", "false")
+               for k in _CLAUDE_PROVIDER_ENV)
+
+
+def _read_json_obj(path: Path | None) -> dict:
+    if path is None:
+        return {}
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _settings_have_claude_auth(path: Path | None) -> bool:
+    """settings.json: apiKeyHelper либо ключ/провайдер в блоке `env`."""
+    settings = _read_json_obj(path)
+    if settings.get("apiKeyHelper"):
+        return True
+    env = settings.get("env")
+    return isinstance(env, dict) and _env_has_claude_auth(env)
+
+
+def claude_credentials_present(config: Config) -> bool:
+    """§auth-status: есть ли у Claude CLI ХОТЬ КАКОЙ-ТО источник входа:
+    токен Ёжика (data/oauth_token); ключ/токен, свой адрес API или облачный
+    провайдер в окружении; файл кредов CLI (.credentials.json); `primaryApiKey`
+    в .claude.json; apiKeyHelper или блок `env` в settings.json /
+    settings.local.json каталога настроек и в настройках администратора
+    (/etc/claude-code/managed-settings.json). Только stat/env/чтение небольших
+    файлов — ни сети, ни запуска CLI. False = «не залогинен наверняка»
+    (cli_status → AUTH_REQUIRED); True входа НЕ доказывает (токен мог протухнуть
+    — это ловит ход)."""
+    if config.load_oauth_token():
+        return True
+    if _env_has_claude_auth(os.environ):
+        return True
+    cfg_dir = _claude_config_dir()
+    if cfg_dir is not None:
+        try:
+            if (cfg_dir / ".credentials.json").stat().st_size > 0:
+                return True
+        except OSError:
+            pass
+        if any(_settings_have_claude_auth(cfg_dir / name)
+               for name in ("settings.json", "settings.local.json")):
+            return True
+    if _read_json_obj(_claude_global_config()).get("primaryApiKey"):
+        return True
+    return _settings_have_claude_auth(CLAUDE_MANAGED_SETTINGS)
+
+
+def claude_credentials_signature(config: Config) -> tuple:
+    """§auth-status: «отпечаток» файлов входа (время изменения токена Ёжика и
+    файла кредов CLI). Изменился — вход обновили снаружи (`claude /login`),
+    прежняя пометка «токен отвергнут» к нему не относится."""
+    cfg_dir = _claude_config_dir()
+    paths = [config.oauth_token_file,
+             cfg_dir / ".credentials.json" if cfg_dir is not None else None]
+    sig = []
+    for p in paths:
+        try:
+            sig.append(p.stat().st_mtime_ns if p is not None else None)
+        except OSError:
+            sig.append(None)
+    return tuple(sig)
+
+
 def claude_via_gateway(config: Config) -> bool:
     """§23: Claude ходит НЕ напрямую в Anthropic (omniroute-шлюз или API-ключ с
     кастомным base_url). Тогда уровень рассуждения не выбирается (efforts []) и
@@ -356,7 +469,8 @@ class ClaudeSession(HedgehogToolHost):
                  send_chat_error, config: Config,
                  mcp_servers: dict[str, dict] | None = None,
                  on_auth_required=None, on_session_id=None, on_status=None,
-                 scheduler=None, roster=None):
+                 scheduler=None, roster=None, on_auth_ok=None,
+                 on_auth_rejected=None):
         self.meta = meta
         # §sched: сервис планировщика/блэкборда (один на процесс) — для MCP-тулов
         # schedule_*/remind/artifact_*. None в тестах/старых вызовах.
@@ -376,6 +490,13 @@ class ClaudeSession(HedgehogToolHost):
         # Зовётся при падении SDK с auth-ошибкой — wss-слой запускает
         # авто-авторизацию (AuthManager, §13).
         self._on_auth_required = on_auth_required
+        # §auth-status: зовётся на успешном результате хода с ответом модели —
+        # wss-слой снимает пометку «Claude не авторизован» (cli_status → OK).
+        self._on_auth_ok = on_auth_ok
+        # §auth-status: зовётся ТОЛЬКО когда CLI сам вернул ошибочный результат
+        # «не залогинен» (не на исключении: там признак ищется в stderr и может
+        # быть ложным) — wss-слой помечает статус Claude как AUTH_REQUIRED.
+        self._on_auth_rejected = on_auth_rejected
         # Персист session_id CLI в meta.json (sync-callback wss-слоя) —
         # основа resume контекста после рестарта Ёжика.
         self._on_session_id = on_session_id
@@ -984,7 +1105,8 @@ class ClaudeSession(HedgehogToolHost):
         # _reader_error: на ошибочном результате труба SDK ещё и кидает
         # исключение (receive_messages), иначе auth-слёт ушёл бы в AGENT_CRASH.
         if self._turn_auth_needed:
-            log.warning("agent.auth_required_result", chat=self.meta.chatId)
+            log.warning("agent.auth_required_result", chat=self.meta.chatId,
+                        status_hook=self._on_auth_rejected is not None)
             # Уведомления оборачиваем в try/finally: если _send_chat_error или
             # on_auth_required кинут (сокет умер и т.п.), клиент всё равно
             # сбрасывается — иначе висел бы мёртвый коннект без логина.
@@ -992,6 +1114,8 @@ class ClaudeSession(HedgehogToolHost):
                 await self._send_chat_error(
                     Err.AUTH_REQUIRED,
                     Msg("claude.auth_required"))
+                if self._on_auth_rejected is not None:
+                    await self._on_auth_rejected()      # §auth-status: статус
                 if self._on_auth_required is not None:
                     await self._on_auth_required()
             finally:
@@ -1165,6 +1289,16 @@ class ClaudeSession(HedgehogToolHost):
             if msg.session_id:
                 self._set_session_id(msg.session_id)
             usage = msg.usage or {}
+            # §auth-status: модель реально ответила (не ошибка, есть выходные
+            # токены) — вход рабочий. Локальный результат без обращения к API
+            # (output_tokens == 0) доказательством не считаем.
+            if (self._on_auth_ok is not None and not msg.is_error
+                    and (usage.get("output_tokens") or 0) > 0):
+                try:
+                    await self._on_auth_ok()
+                except Exception as e:  # noqa: BLE001 — статус не должен ронять ридер
+                    log.warning("agent.auth_ok_hook_failed",
+                                chat=self.meta.chatId, err=str(e))
             done_frame = await self._publish("agent_done", {
                 "result": msg.result or "",
                 "usage": {

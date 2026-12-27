@@ -368,6 +368,31 @@ def find_own_objects(config, prefix: str) -> dict[str, dict]:
     return found
 
 
+_HH_OBJECT_ID = re.compile(r"^hh_([0-9a-f]{8,64})_.")
+
+
+def hedgehog_instances(config) -> dict[str, set[str]]:
+    """Экземпляры Ёжика, чьи объекты есть в конфиге Caddy: {instanceId: {@id}}
+    (метка проверки, маршруты, политика, разрешение on-demand). Серверы
+    `hh_http`/`hh_https` — ключи, а не `@id`, и сюда не попадают."""
+    found: dict[str, set[str]] = {}
+
+    def walk(node):
+        if isinstance(node, dict):
+            ident = node.get("@id")
+            m = _HH_OBJECT_ID.match(ident) if isinstance(ident, str) else None
+            if m:
+                found.setdefault(m.group(1), set()).add(ident)
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(config)
+    return found
+
+
 def _dig(node, *keys):
     for k in keys:
         if not isinstance(node, dict):

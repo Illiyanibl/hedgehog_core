@@ -67,6 +67,8 @@ class Err:
     INVALID_DOMAIN = "INVALID_DOMAIN"
     CADDY_UNAVAILABLE = "CADDY_UNAVAILABLE"
     ROUTE_CONFLICT = "ROUTE_CONFLICT"
+    # Caddy на этом сервере управляет другой Ёжик — экземпляр пассивен (25.9 п. 15).
+    APP_DOMAIN_UNAVAILABLE = "APP_DOMAIN_UNAVAILABLE"
 
 
 class BadFrame(Exception):

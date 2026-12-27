@@ -187,6 +187,10 @@ class Config:
     # §app_domain (§25). Admin API Caddy (контейнер hedgehog-caddy в сети Ёжика).
     # Пусто / off / none / 0 → Ёжик не обращается к Caddy вообще (None).
     caddy_admin_url: str | None = field(default_factory=_caddy_admin_from_env)
+    # HEDGEHOG_CADDY_TAKEOVER=1 — явный выход из пассивного режима (§25.9 п. 15):
+    # пока задана, экземпляр не уступает Caddy другому Ёжику.
+    caddy_takeover: bool = field(default_factory=lambda: os.environ.get(
+        "HEDGEHOG_CADDY_TAKEOVER", "").strip().lower() in ("1", "true", "yes", "on"))
     # Внутренний слушатель (ask для on-demand TLS): порт НЕ публикуется наружу,
     # достижим только из docker-сети. caddy_ask_url — как его видит Caddy.
     # Адрес привязки — НЕ host публичных портов: 0.0.0.0 только в контейнере

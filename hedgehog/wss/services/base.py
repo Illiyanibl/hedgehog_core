@@ -37,6 +37,8 @@ class AuthHost(Protocol):
 
     async def _broadcast_meta(self, ftype: str, meta: ChatMeta) -> None: ...
 
+    async def _push_models_list(self, cli: str) -> None: ...
+
     def _spawn_tracked(self, conn_id: int, op_id: str, kind: str, coro: Any,
                        *, broadcast: bool = False) -> None: ...
 
@@ -69,7 +71,7 @@ class ModelsHost(Protocol):
     hub: Hub
     store: ChatStore
     sessions: dict                    # §models M1: занят ли агент Claude
-    cli_auth: CliAuthService          # MED-1: clear_token_rejected()
+    cli_auth: CliAuthService          # MED-1: clear_token_rejected(); claude_auth_required()
     cli_installer: CliInstallService  # list_models: CLI не установлен → NO_CLI
 
     async def _broadcast_cli_status(self, cli: str, *,

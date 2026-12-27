@@ -594,7 +594,8 @@ class HedgehogServer:
                 "server_version": self.config.server_version,
                 "server_commit": SERVER_COMMIT,   # §update: HEAD для сверки с репо
                 "supported_v": list(self.config.protocol_versions),
-                # §25: app_domain — только когда Caddy включён и отвечает
+                # §25: app_domain — только когда Caddy включён, отвечает и им
+                # не управляет другой Ёжик (пассивный режим, 25.9 п. 15)
                 "capabilities": list(self.config.capabilities) + (
                     ["app_domain"] if self.app_domain.available else []),
                 # §cli-types: какие типы CLI-агентов умеет этот Ёžik (клиент
@@ -2043,6 +2044,8 @@ class HedgehogServer:
         session = ClaudeSession(meta, publish, chat_error, self.config,
                                 mcp_servers=mcp_servers,
                                 on_auth_required=self.cli_auth.on_chat_auth_required,
+                                on_auth_ok=self.cli_auth.on_chat_auth_ok,
+                                on_auth_rejected=self.cli_auth.on_chat_auth_rejected,
                                 on_session_id=save_session_id,
                                 on_status=self._chat_status_notifier(meta.chatId),
                                 scheduler=self.scheduler,

@@ -159,6 +159,10 @@ class CliInstallService:
                   == auth_store.SUBSCRIPTION
                   and not LOGIN_MODULES[cli_type].is_logged_in()):
                 state = "AUTH_REQUIRED"      # токена нет — проба не нужна
+            elif self.host.cli_auth.claude_creds_missing(cli_type):
+                # §auth-status: у Claude нет ни одного источника входа, а кэш
+                # моделей хранит OK прошлой пробы — «не залогинен» наверняка
+                state = "AUTH_REQUIRED"
             elif self.host.cli_auth.token_rejected(cli_type):
                 state = "AUTH_REQUIRED"      # MED-1: токен есть, но CLI ответил 401
             else:
